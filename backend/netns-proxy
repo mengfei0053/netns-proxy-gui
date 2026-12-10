@@ -1,0 +1,463 @@
+#!/usr/bin/python3 -I
+"""Manage only the temporary network resources created by this project."""
+import argparse
+import contextlib
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import runpy
+import pwd
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+IP = '/usr/sbin/ip'
+NFT = '/usr/sbin/nft'
+SYSTEMCTL = '/usr/bin/systemctl'
+SYSTEMD_RUN = '/usr/bin/systemd-run'
+SOCAT = '/usr/bin/socat'
+CURL = '/usr/bin/curl'
+HELPER_DIR = Path(__file__).resolve().parent
+TUN_PATHS = (str(HELPER_DIR / 'tun2socks'), '/usr/lib/netns-proxy-gui/tun2socks',
+             '/usr/local/bin/tun2socks', '/usr/bin/tun2socks', '/usr/local/sbin/tun2socks')
+STATE = Path('/run/netns-proxy-gui')
+NETNS_CONFIG = Path('/etc/netns')
+DNS_PROGRAM = str(HELPER_DIR / 'dns-relay.py')
+PROBE_PROGRAM = str(HELPER_DIR / 'probe-service.py')
+CAPTURE_PROGRAM = str(HELPER_DIR / 'capture.py')
+POOL = ipaddress.IPv4Network('10.207.252.0/24')
+RELAY_PORT = 19651
+TUN = 'tun0'
+# Do not search paths from the desktop or inherit its proxy or systemd environment.
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
+# Only these desktop settings are passed to Grok Bot, after setpriv drops root.
+DESKTOP_ENV = {
+    'display': 'DISPLAY', 'wayland-display': 'WAYLAND_DISPLAY', 'xauthority': 'XAUTHORITY',
+    'session-type': 'XDG_SESSION_TYPE', 'current-desktop': 'XDG_CURRENT_DESKTOP',
+    'session-desktop': 'XDG_SESSION_DESKTOP', 'desktop-session': 'DESKTOP_SESSION',
+    'config-home': 'XDG_CONFIG_HOME', 'data-home': 'XDG_DATA_HOME',
+    'cache-home': 'XDG_CACHE_HOME', 'state-home': 'XDG_STATE_HOME',
+    'keyring-control': 'GNOME_KEYRING_CONTROL', 'lang': 'LANG',
+}
+
+
+def run(*args, check=True, stdin=None):
+    try:
+        result = subprocess.run(args, text=True, input=stdin, capture_output=True,
+                                timeout=15, env=ENV, cwd='/')
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f'{Path(args[0]).name}: {error}') from error
+    if check and result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or str(result.returncode)
+        raise RuntimeError(f'{" ".join(args)}: {detail}')
+    return result
+
+
+class Network:
+    def __init__(self, name, slot):
+        self.name = 'npg-' + name
+        self.slot = slot
+        self.subnet = ipaddress.IPv4Network((int(POOL.network_address) + slot * 4, 30))
+        self.host, self.peer = map(str, self.subnet.hosts())
+        self.veth = f'npg{slot:02d}h'
+        self.state = STATE / (self.name + '.json')
+        self.probe_socket = STATE / (self.name + '.sock')
+        self.dns_link = NETNS_CONFIG / self.name
+        self.dns = STATE / f'{self.name}-etc'
+
+    def inside(self, *args, **kwargs):
+        return run(IP, 'netns', 'exec', self.name, *args, **kwargs)
+
+    def unit(self, service):
+        return f'{self.name}-{service}.service'
+
+
+def config_name(value):
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,23}', value):
+        raise argparse.ArgumentTypeError('name: 1–24 lowercase letters, digits or hyphens; starts with a letter')
+    return value
+
+
+def port_number(value):
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError('proxy port must be in 1–65535')
+    return port
+
+
+def unit_active(unit):
+    return run(SYSTEMCTL, 'is-active', '--quiet', unit, check=False).returncode == 0
+
+
+def unit_exists(unit):
+    loaded = run(SYSTEMCTL, 'show', '--property=LoadState', '--value', unit, check=False)
+    return loaded.stdout.strip() not in ('', 'not-found')
+
+
+def namespace_exists(net):
+    return Path('/run/netns', net.name).exists()
+
+
+def status(name):
+    state_file = STATE / f'npg-{name}.json'
+    try:
+        info = json.loads(state_file.read_text())
+    except FileNotFoundError:
+        return {'state': 'unmanaged' if Path('/run/netns', f'npg-{name}').exists() else 'stopped'}
+    net = Network(name, info['slot'])
+    services = {svc: unit_active(net.unit(svc)) for svc in ('relay', 'tunnel', 'dns')}
+    namespace = namespace_exists(net)
+    tun = None  # An unprivileged refresh cannot enter the namespace to inspect tun0.
+    if not namespace:
+        tun = False
+    elif os.geteuid() == 0:
+        tun = run(IP, '-n', net.name, 'link', 'show', 'dev', TUN, check=False).returncode == 0
+    ready = info.get('ready', False) and all(services.values()) and tun is not False
+    return {**info, 'state': 'running' if ready else 'degraded', 'services': services, 'tun': tun}
+
+
+@contextlib.contextmanager
+def network_lock():
+    os.umask(0o022)
+    STATE.mkdir(mode=0o755, exist_ok=True)
+    with (STATE / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def write_state(net, port, ready=False):
+    pending = net.state.with_suffix('.tmp')
+    pending.write_text(json.dumps({'slot': net.slot, 'proxy_port': port, 'host': net.host,
+                                   'peer': net.peer, 'ready': ready}))
+    pending.replace(net.state)
+
+
+def find_slot(name):
+    routes = json.loads(run(IP, '-j', '-4', 'route', 'show', 'table', 'all').stdout)
+    occupied = [ipaddress.IPv4Network(r['dst'], strict=False) for r in routes
+                if r.get('dst') not in (None, 'default', '0.0.0.0/0')]
+    used = {json.loads(file.read_text())['slot'] for file in STATE.glob('npg-*.json')}
+    for slot in range(64):
+        net = Network(name, slot)
+        if slot in used or any(net.subnet.overlaps(route) for route in occupied):
+            continue
+        if not Path('/sys/class/net', net.veth).exists():
+            return net
+    raise RuntimeError(f'no unused /30 from {POOL}')
+
+
+def rules(net):
+    return f'''table inet npg {{
+ chain input {{
+  type filter hook input priority filter; policy drop;
+  iifname "lo" accept
+  iifname "{TUN}" meta nfproto ipv4 ct state established,related accept
+  iifname "uplink" ip saddr {net.host} tcp sport {RELAY_PORT} ct state established accept
+ }}
+ chain output {{
+  type filter hook output priority filter; policy drop;
+  oifname "lo" accept
+  oifname "{TUN}" meta nfproto ipv4 meta l4proto tcp accept
+  oifname "uplink" meta skuid 0 ip daddr {net.host} tcp dport {RELAY_PORT} accept
+ }}
+ chain forward {{ type filter hook forward priority filter; policy drop; }}
+}}
+'''
+
+
+def owns_dns_link(net):
+    return net.dns_link.is_symlink() and net.dns_link.readlink() == net.dns
+
+
+def prepare_network(net):
+    NETNS_CONFIG.mkdir(exist_ok=True)
+    if owns_dns_link(net):
+        net.dns_link.unlink()  # A dangling link can remain after a reboot.
+    net.dns.mkdir()
+    net.dns_link.symlink_to(net.dns, target_is_directory=True)
+    (net.dns / 'resolv.conf').write_text('nameserver 127.0.0.1\noptions timeout:4 attempts:1\n')
+    nss = Path('/etc/nsswitch.conf').read_text()
+    nss, count = re.subn(r'^\s*hosts:.*$', 'hosts: files dns', nss, flags=re.MULTILINE)
+    (net.dns / 'nsswitch.conf').write_text(nss if count else nss + '\nhosts: files dns\n')
+    run(IP, 'netns', 'add', net.name)
+    net.inside(NFT, '-f', '-', stdin=rules(net))
+    net.inside('/usr/sbin/sysctl', '-q', '-w', 'net.ipv4.ip_unprivileged_port_start=53')
+    if Path('/proc/sys/net/ipv6/conf/all/disable_ipv6').exists():
+        net.inside('/usr/sbin/sysctl', '-q', '-w', 'net.ipv6.conf.all.disable_ipv6=1',
+                   'net.ipv6.conf.default.disable_ipv6=1')
+    run(IP, 'link', 'add', net.veth, 'type', 'veth', 'peer', 'name', 'npg-peer', 'netns', net.name)
+    run(IP, '-n', net.name, 'link', 'set', 'npg-peer', 'name', 'uplink')
+    run(IP, 'address', 'add', f'{net.host}/30', 'dev', net.veth)
+    run(IP, 'link', 'set', net.veth, 'up')
+    run(IP, '-n', net.name, 'address', 'add', f'{net.peer}/30', 'dev', 'uplink')
+    for iface in ('lo', 'uplink'):
+        run(IP, '-n', net.name, 'link', 'set', iface, 'up')
+    net.inside(IP, 'tuntap', 'add', 'dev', TUN, 'mode', 'tun')
+    run(IP, '-n', net.name, 'address', 'add', '198.18.0.1/32', 'dev', TUN)
+    run(IP, '-n', net.name, 'link', 'set', TUN, 'mtu', '1500', 'up')
+    run(IP, '-n', net.name, 'route', 'add', 'default', 'dev', TUN)
+
+
+def launch_service(net, service, *args):
+    run(SYSTEMD_RUN, '--quiet', '--collect', '--expand-environment=no', '--property=Type=exec',
+        '--property=KillMode=control-group', '--property=TimeoutStopSec=3s',
+        '--property=NoNewPrivileges=yes', f'--unit={net.unit(service)}', *args)
+
+
+def start_services(net, port, tun2socks, owner):
+    listener = (f'TCP4-LISTEN:{RELAY_PORT},bind={net.host},so-bindtodevice={net.veth},'
+                f'range={net.peer}/32,reuseaddr,fork,max-children=128')
+    launch_service(net, 'relay', SOCAT, listener, f'TCP4:127.0.0.1:{port},connect-timeout=5')
+    launch_service(net, 'tunnel', IP, 'netns', 'exec', net.name, tun2socks, '--device', TUN,
+                   '--proxy', f'socks5://{net.host}:{RELAY_PORT}', '--loglevel', 'warn')
+    launch_service(net, 'dns', IP, 'netns', 'exec', net.name, '/usr/bin/setpriv',
+                   '--reuid=65534', '--regid=65534', '--clear-groups',
+                   '/usr/bin/python3', '-I', DNS_PROGRAM)
+    launch_service(net, 'probe', IP, 'netns', 'exec', net.name, '/usr/bin/python3', '-I',
+                   PROBE_PROGRAM, str(net.probe_socket), str(owner))
+    for _ in range(20):
+        if net.probe_socket.exists():
+            break
+        time.sleep(0.1)
+    for svc in ('relay', 'tunnel', 'dns', 'probe'):
+        if not unit_active(net.unit(svc)):
+            raise RuntimeError(f'{net.unit(svc)} exited; see journalctl -u {net.unit(svc)}')
+    if not net.probe_socket.exists():
+        raise RuntimeError(f'{net.unit("probe")} did not create the query socket')
+
+
+def cleanup(net):
+    errors = []
+
+    def attempt(action):
+        try:
+            action()
+        except (OSError, RuntimeError) as error:
+            errors.append(str(error))
+
+    # Remove the only physical path even if a desktop process holds the old namespace open.
+    if Path('/sys/class/net', net.veth).exists():
+        attempt(lambda: run(IP, 'link', 'delete', 'dev', net.veth))
+    for svc in ('app', 'grok', 'command', 'probe', 'relay', 'tunnel', 'dns'):
+        unit = net.unit(svc)
+        if unit_exists(unit):
+            attempt(lambda: run(SYSTEMCTL, 'stop', unit))
+    if namespace_exists(net):
+        attempt(lambda: run(IP, 'netns', 'delete', net.name))
+    # Keep ownership records on failure so cleanup can be retried.
+    if errors:
+        raise RuntimeError('incomplete cleanup: ' + '; '.join(errors))
+    if owns_dns_link(net):
+        net.dns_link.unlink()
+    if net.dns.exists():
+        shutil.rmtree(net.dns)
+    net.probe_socket.unlink(missing_ok=True)
+    net.state.with_suffix('.tmp').unlink(missing_ok=True)
+    net.state.unlink(missing_ok=True)
+
+
+def check_socks(port):
+    import socket
+    with socket.create_connection(('127.0.0.1', port), timeout=3) as conn:
+        conn.sendall(b'\x05\x01\x00')
+        with conn.makefile('rb') as wire:
+            if wire.read(2) != b'\x05\x00':
+                raise RuntimeError(f'127.0.0.1:{port} did not accept unauthenticated SOCKS5')
+
+
+def trusted_executable(path):
+    try:
+        resolved = Path(path).resolve(strict=True)
+        info = resolved.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                info.st_mode & 0o022 or not os.access(resolved, os.X_OK)):
+            return None
+        for directory in resolved.parents:
+            meta = directory.stat()
+            if meta.st_uid != 0 or meta.st_mode & 0o022:
+                return None
+        return str(resolved)
+    except OSError:
+        return None
+
+
+def start(name, port):
+    owner = int(os.environ.get('PKEXEC_UID') or os.environ.get('SUDO_UID') or '0')
+    if (STATE / f'npg-{name}.json').exists():
+        raise RuntimeError('profile already owns resources; stop it before starting again')
+    tun2socks = next((binary for p in TUN_PATHS if (binary := trusted_executable(p))), None)
+    if not tun2socks:
+        raise RuntimeError('tun2socks is missing or not root-owned; install the netns-proxy-gui deb')
+    for path in (IP, NFT, SOCAT, SYSTEMCTL, SYSTEMD_RUN, DNS_PROGRAM, PROBE_PROGRAM):
+        if not Path(path).is_file():
+            raise RuntimeError(f'required dependency missing: {path}')
+    check_socks(port)
+    net = find_slot(name)
+    dns_conflict = os.path.lexists(net.dns_link) and not owns_dns_link(net)
+    if namespace_exists(net) or net.dns.exists() or dns_conflict or any(
+            unit_exists(net.unit(s)) for s in ('app', 'grok', 'command', 'probe', 'relay', 'tunnel', 'dns')) or net.probe_socket.exists():
+        raise RuntimeError(f'{net.name} collides with existing resources; choose another name')
+    write_state(net, port)
+    try:
+        prepare_network(net)
+        start_services(net, port, tun2socks, owner)
+        write_state(net, port, ready=True)
+    except (OSError, RuntimeError) as error:
+        try:
+            cleanup(net)
+        except (OSError, RuntimeError) as rollback:
+            raise RuntimeError(f'{error}; {rollback}') from error
+        raise
+
+
+def stop(name):
+    try:
+        info = json.loads((STATE / f'npg-{name}.json').read_text())
+    except FileNotFoundError:
+        return
+    cleanup(Network(name, info['slot']))
+
+
+def probe(name):
+    info = status(name)
+    if info['state'] != 'running':
+        raise RuntimeError('start this profile before testing connectivity')
+    endpoint = Network(name, info['slot']).probe_socket
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(15)
+            conn.connect(str(endpoint))
+            with conn.makefile('rb') as wire:
+                response = json.loads(wire.readline(4096))
+    except (FileNotFoundError, ConnectionRefusedError) as error:
+        raise RuntimeError('出口检测服务未运行；请停止后重新启动此配置一次。') from error
+    except PermissionError as error:
+        raise RuntimeError('只有启动此配置的用户可以测试出口。') from error
+    if 'error' in response:
+        raise RuntimeError(response['error'])
+    return {**info, **response}
+
+
+def app_environment(args, account):
+    runtime = f'/run/user/{account.pw_uid}'
+    environment = [f'HOME={account.pw_dir}', f'USER={account.pw_name}', f'LOGNAME={account.pw_name}',
+                   f'XDG_RUNTIME_DIR={runtime}', f'DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus',
+                   f'PATH={ENV["PATH"]}']
+    for option, key in DESKTOP_ENV.items():
+        value = getattr(args, option.replace('-', '_'), '')
+        if value and len(value) <= 4096:
+            environment.append(f'{key}={value}')
+    return environment
+
+
+def app_argv(payload):
+    if len(payload.encode('utf-8')) > 64 * 1024:
+        raise ValueError('application command is too long')
+    argv = json.loads(payload)
+    if (not isinstance(argv, list) or not 1 <= len(argv) <= 128 or
+            any(not isinstance(arg, str) or '\0' in arg for arg in argv) or
+            not os.path.isabs(argv[0])):
+        raise ValueError('invalid arguments for application')
+    return argv
+
+
+def app_context(args):
+    uid = int(os.environ.get('PKEXEC_UID', '0'))
+    if uid < 1000 or uid == 65534:
+        raise RuntimeError('launch the app from a normal desktop account using pkexec')
+    account = pwd.getpwuid(uid)
+    info = status(args.name)
+    if info['state'] != 'running':
+        raise RuntimeError('start this profile before launching an app')
+    return Network(args.name, info['slot']), account
+
+
+def app_command(net, args, account, argv):
+    environment = app_environment(args, account)
+    return (IP, 'netns', 'exec', net.name, '/usr/bin/setpriv',
+            f'--reuid={account.pw_uid}', f'--regid={account.pw_gid}', '--init-groups',
+            '--no-new-privs', '/usr/bin/env', '-i', '-C', account.pw_dir, '--', *environment, *argv)
+
+
+def run_command(args):
+    net, account = app_context(args)
+    argv = app_command(net, args, account, app_argv(args.app_argv))
+    capture = runpy.run_path(CAPTURE_PROGRAM)['capture']
+    try:
+        return capture([SYSTEMD_RUN, '--quiet', '--collect', '--wait', '--pipe', '--expand-environment=no',
+                        '--property=Type=exec', '--property=RuntimeMaxSec=25s',
+                        '--property=TimeoutStopSec=1s', '--property=KillMode=control-group',
+                        '--property=NoNewPrivileges=yes', f'--unit={net.unit("command")}', *argv], ENV)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError('命令运行超时。') from error
+
+
+def launch_app(args):
+    net, account = app_context(args)
+    if not (args.display or args.wayland_display):
+        raise RuntimeError('start the GUI inside your desktop session, not over a plain terminal')
+    if any(unit_active(net.unit(svc)) for svc in ('app', 'grok')):
+        raise RuntimeError('an application is already running in this profile; quit it first')
+    argv = app_argv(args.app_argv)
+    if getattr(args, 'terminal', False):
+        terminal = '/usr/bin/xterm'
+        if not Path(terminal).is_file():
+            raise RuntimeError('交互终端模式需要安装 xterm。')
+        argv = [terminal, '-T', f'隔离终端 · {args.name}', '-e', *argv]
+    launch_service(net, 'app', *app_command(net, args, account, argv))
+    time.sleep(0.35)
+    if not unit_active(net.unit('app')):
+        raise RuntimeError('app exited or reused an existing instance; quit the ordinary instance '
+                           f'first and see journalctl -u {net.unit("app")}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    verbs = parser.add_subparsers(dest='verb', required=True)
+    for verb in ('status', 'start', 'stop', 'probe', 'launch-app', 'run-command'):
+        cmd = verbs.add_parser(verb)
+        cmd.add_argument('name', type=config_name)
+        if verb == 'start':
+            cmd.add_argument('port', type=port_number)
+        if verb in ('launch-app', 'run-command'):
+            cmd.add_argument('--app-argv', required=True)
+            if verb == 'launch-app':
+                cmd.add_argument('--terminal', action='store_true')
+            for option in DESKTOP_ENV:
+                cmd.add_argument(f'--{option}', default='')
+    args = parser.parse_args()
+    try:
+        if args.verb == 'status':
+            print(json.dumps(status(args.name)))
+            return 0
+        if args.verb == 'probe':
+            print(json.dumps(probe(args.name)))
+            return 0
+        if os.geteuid() != 0:
+            raise RuntimeError('use pkexec or sudo for this action')
+        if args.verb == 'run-command':
+            report = run_command(args)
+            print(json.dumps({**status(args.name), 'command_result': report}))
+            return 0
+        with network_lock():
+            if args.verb == 'start':
+                start(args.name, args.port)
+            elif args.verb == 'stop':
+                stop(args.name)
+            elif args.verb == 'launch-app':
+                launch_app(args)
+        print(json.dumps(status(args.name)))
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f'{args.verb} {args.name}: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
