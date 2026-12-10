@@ -91,6 +91,16 @@ def port_number(value):
     return port
 
 
+def ipv4_host(value):
+    try:
+        address = ipaddress.IPv4Address(value.strip())
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('proxy host must be a valid IPv4 address') from error
+    if address.is_unspecified or address.is_multicast or address == ipaddress.IPv4Address('255.255.255.255'):
+        raise argparse.ArgumentTypeError('proxy host must be a routable or loopback IPv4 address')
+    return str(address)
+
+
 def unit_active(unit):
     return run(SYSTEMCTL, 'is-active', '--quiet', unit, check=False).returncode == 0
 
@@ -172,10 +182,10 @@ def network_lock():
         yield
 
 
-def write_state(net, port, ready=False):
+def write_state(net, port, ready=False, proxy_host='127.0.0.1'):
     pending = net.state.with_suffix('.tmp')
-    pending.write_text(json.dumps({'slot': net.slot, 'proxy_port': port, 'host': net.host,
-                                   'peer': net.peer, 'ready': ready}))
+    pending.write_text(json.dumps({'slot': net.slot, 'proxy_host': proxy_host, 'proxy_port': port,
+                                   'host': net.host, 'peer': net.peer, 'ready': ready}))
     pending.replace(net.state)
 
 
@@ -251,10 +261,10 @@ def launch_service(net, service, *args):
         '--property=NoNewPrivileges=yes', f'--unit={net.unit(service)}', *args)
 
 
-def start_services(net, port, tun2socks, owner):
+def start_services(net, port, tun2socks, owner, proxy_host='127.0.0.1'):
     listener = (f'TCP4-LISTEN:{RELAY_PORT},bind={net.host},so-bindtodevice={net.veth},'
                 f'range={net.peer}/32,reuseaddr,fork,max-children=128')
-    launch_service(net, 'relay', SOCAT, listener, f'TCP4:127.0.0.1:{port},connect-timeout=5')
+    launch_service(net, 'relay', SOCAT, listener, f'TCP4:{proxy_host}:{port},connect-timeout=5')
     launch_service(net, 'tunnel', IP, 'netns', 'exec', net.name, tun2socks, '--device', TUN,
                    '--proxy', f'socks5://{net.host}:{RELAY_PORT}', '--loglevel', 'warn')
     launch_service(net, 'dns', IP, 'netns', 'exec', net.name, '/usr/bin/setpriv',
@@ -305,13 +315,13 @@ def cleanup(net):
     net.state.unlink(missing_ok=True)
 
 
-def check_socks(port):
+def check_socks(port, host='127.0.0.1'):
     import socket
-    with socket.create_connection(('127.0.0.1', port), timeout=3) as conn:
+    with socket.create_connection((host, port), timeout=3) as conn:
         conn.sendall(b'\x05\x01\x00')
         with conn.makefile('rb') as wire:
             if wire.read(2) != b'\x05\x00':
-                raise RuntimeError(f'127.0.0.1:{port} did not accept unauthenticated SOCKS5')
+                raise RuntimeError(f'{host}:{port} did not accept unauthenticated SOCKS5')
 
 
 def trusted_executable(path):
@@ -330,7 +340,7 @@ def trusted_executable(path):
         return None
 
 
-def start(name, port):
+def start(name, port, proxy_host='127.0.0.1'):
     owner = int(os.environ.get('PKEXEC_UID') or os.environ.get('SUDO_UID') or '0')
     if (STATE / f'npg-{name}.json').exists():
         raise RuntimeError('profile already owns resources; stop it before starting again')
@@ -340,7 +350,7 @@ def start(name, port):
     for path in (IP, NFT, SOCAT, SYSTEMCTL, SYSTEMD_RUN, DNS_PROGRAM, PROBE_PROGRAM):
         if not Path(path).is_file():
             raise RuntimeError(f'required dependency missing: {path}')
-    check_socks(port)
+    check_socks(port, proxy_host)
     net = find_slot(name)
     dns_conflict = os.path.lexists(net.dns_link) and not owns_dns_link(net)
     existing_units = (
@@ -350,11 +360,11 @@ def start(name, port):
     )
     if namespace_exists(net) or net.dns.exists() or dns_conflict or existing_units or net.probe_socket.exists():
         raise RuntimeError(f'{net.name} collides with existing resources; choose another name')
-    write_state(net, port)
+    write_state(net, port, proxy_host=proxy_host)
     try:
         prepare_network(net)
-        start_services(net, port, tun2socks, owner)
-        write_state(net, port, ready=True)
+        start_services(net, port, tun2socks, owner, proxy_host=proxy_host)
+        write_state(net, port, ready=True, proxy_host=proxy_host)
     except (OSError, RuntimeError) as error:
         try:
             cleanup(net)
@@ -490,6 +500,7 @@ def main():
         cmd.add_argument('name', type=config_name)
         if verb == 'start':
             cmd.add_argument('port', type=port_number)
+            cmd.add_argument('--proxy-host', type=ipv4_host, default='127.0.0.1')
         if verb in ('launch-app', 'run-command'):
             cmd.add_argument('--app-argv', required=True)
             if verb == 'launch-app':
@@ -513,7 +524,7 @@ def main():
             return 0
         with network_lock():
             if args.verb == 'start':
-                start(args.name, args.port)
+                start(args.name, args.port, proxy_host=args.proxy_host)
             elif args.verb == 'stop':
                 stop(args.name)
             elif args.verb == 'launch-app':

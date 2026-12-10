@@ -1,4 +1,4 @@
-use crate::profiles::Profile;
+use crate::profiles::{DEFAULT_PROXY_HOST, Profile};
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -141,6 +141,7 @@ pub enum State {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Snapshot {
     pub state: State,
+    pub proxy_host: Option<String>,
     pub proxy_port: Option<u16>,
     pub host: Option<String>,
     pub peer: Option<String>,
@@ -166,6 +167,19 @@ impl Snapshot {
         } else {
             0
         }
+    }
+
+    pub fn proxy_host<'a>(&'a self, profile: &'a Profile) -> &'a str {
+        self.proxy_host
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| profile.proxy_host())
+    }
+
+    pub fn proxy_endpoint(&self, profile: &Profile) -> String {
+        let host = self.proxy_host(profile);
+        let port = self.proxy_port.unwrap_or(profile.proxy_port);
+        format!("{host}:{port}")
     }
 }
 
@@ -255,6 +269,10 @@ pub fn execute(action: Action, profile: &Profile) -> Result<Snapshot, String> {
     command.args([verb, &profile.name]);
     if action == Action::Start {
         command.arg(profile.proxy_port.to_string());
+        let host = profile.proxy_host();
+        if host != DEFAULT_PROXY_HOST {
+            command.arg(format!("--proxy-host={host}"));
+        }
     }
     if action == Action::Launch {
         if verb == "launch-app" && profile.allows_multiple_instances() {

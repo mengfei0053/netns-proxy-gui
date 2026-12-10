@@ -2,9 +2,9 @@ use super::widgets::{
     Tone, card, field_label, micro_pill, mono_chip, pipeline_arrow, pipeline_node, section_header,
     segment_button, status_pill,
 };
-use super::{Dashboard, LaunchForm, LaunchMode, diagnostic_commands};
+use super::{Dashboard, LaunchForm, LaunchMode, ProfileEditForm, diagnostic_commands};
 use crate::backend::{Action, CommandResult, Setup, Snapshot, State};
-use crate::profiles::Profile;
+use crate::profiles::{DEFAULT_PROXY_HOST, Profile};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{
@@ -109,8 +109,7 @@ impl Dashboard {
     ) -> Div {
         let (badge, tone) = state_badge(snapshot);
         let working = self.is_profile_working(&profile.name);
-        let endpoint = snapshot.proxy_port.unwrap_or(profile.proxy_port);
-        let socks_addr = format!("127.0.0.1:{endpoint}");
+        let socks_addr = snapshot.proxy_endpoint(profile);
         let ready_backend = self.backend_setup == Setup::Ready;
         let busy = self.is_busy();
         let running = snapshot.state == State::Running;
@@ -121,6 +120,11 @@ impl Dashboard {
             .is_some()
             || profile.command.is_some();
         let confirming_remove = self.confirm_remove.as_deref() == Some(profile.name.as_str());
+        let editing_identity = self
+            .editing_profile
+            .as_ref()
+            .filter(|form| form.original_name == profile.name);
+        let edit_identity_profile = profile.clone();
         let app_instances = snapshot.running_app_instances();
         let allow_multiple = profile.allows_multiple_instances();
         let is_oneshot = profile.command.as_ref().is_some_and(|spec| !spec.terminal);
@@ -162,78 +166,105 @@ impl Dashboard {
         let remove_name = profile.name.clone();
         let confirm_name = profile.name.clone();
 
-        card(p).p_5().gap_4().child(
-            h_flex()
-                .justify_between()
-                .items_start()
-                .gap_4()
-                .flex_wrap()
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(p.text)
-                                        .child(profile.name.clone()),
-                                )
-                                .child(status_pill(badge, tone, working, p))
-                                .when_some(app_status_badge, |el, label| {
-                                    el.child(micro_pill(
-                                        Some(if is_terminal {
-                                            AssetIcon::Terminal
-                                        } else {
-                                            AssetIcon::AppWindow
-                                        }),
-                                        label,
-                                        Tone::Success,
+        card(p)
+            .p_5()
+            .gap_4()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text)
+                                            .child(profile.name.clone()),
+                                    )
+                                    .child(status_pill(badge, tone, working, p))
+                                    .when_some(app_status_badge, |el, label| {
+                                        el.child(micro_pill(
+                                            Some(if is_terminal {
+                                                AssetIcon::Terminal
+                                            } else {
+                                                AssetIcon::AppWindow
+                                            }),
+                                            label,
+                                            Tone::Success,
+                                            p,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(mono_chip(
+                                        format!("npg-{}", profile.name),
+                                        p.text_secondary,
                                         p,
+                                        cx,
                                     ))
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .flex_wrap()
-                                .child(mono_chip(
-                                    format!("npg-{}", profile.name),
-                                    p.text_secondary,
-                                    p,
-                                    cx,
-                                ))
-                                .child(mono_chip("tun0", p.text_muted, p, cx))
-                                .child(mono_chip(
-                                    format!("socks5://{socks_addr}"),
-                                    p.accent_text,
-                                    p,
-                                    cx,
-                                ))
-                                .child(
-                                    Clipboard::new(SharedString::from(format!(
-                                        "copy-socks-{}",
+                                    .child(mono_chip("tun0", p.text_muted, p, cx))
+                                    .child(mono_chip(
+                                        format!("socks5://{socks_addr}"),
+                                        p.accent_text,
+                                        p,
+                                        cx,
+                                    ))
+                                    .child(
+                                        Clipboard::new(SharedString::from(format!(
+                                            "copy-socks-{}",
+                                            profile.name
+                                        )))
+                                        .value(socks_addr)
+                                        .tooltip("复制代理地址"),
+                                    )
+                                    .when(editing_identity.is_none(), |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!(
+                                                "edit-profile-{}",
+                                                profile.name
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(AssetIcon::Pencil)
+                                            .label("编辑配置")
+                                            .tooltip("修改配置名称与 SOCKS5 代理地址")
+                                            .disabled(busy || self.load_failed)
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.start_edit_profile(
+                                                    &edit_identity_profile,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .when(stopped, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "start-{}",
                                         profile.name
                                     )))
-                                    .value(socks_addr)
-                                    .tooltip("复制代理地址"),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .when(stopped, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!("start-{}", profile.name)))
                                     .primary()
                                     .small()
                                     .icon(IconName::Play)
@@ -248,83 +279,91 @@ impl Dashboard {
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.run(Action::Start, vec![start_profile.clone()], cx);
                                     })),
-                            )
-                        })
-                        .when(
-                            running && has_launch_target && single_instance_active,
-                            |el| {
-                                el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "launched-{}",
-                                        profile.name
-                                    )))
-                                    .success()
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::CircleCheck)
-                                    .label(if is_terminal {
-                                        "终端已启动"
-                                    } else {
-                                        "应用已启动"
-                                    })
-                                    .tooltip("单实例目标正在此隔离网络中运行，不可重复启动")
-                                    .disabled(true),
                                 )
-                            },
-                        )
-                        .when(
-                            running && has_launch_target && !single_instance_active,
-                            |el| {
+                            })
+                            .when(
+                                running && has_launch_target && single_instance_active,
+                                |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!(
+                                            "launched-{}",
+                                            profile.name
+                                        )))
+                                        .success()
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::CircleCheck)
+                                        .label(if is_terminal {
+                                            "终端已启动"
+                                        } else {
+                                            "应用已启动"
+                                        })
+                                        .tooltip("单实例目标正在此隔离网络中运行，不可重复启动")
+                                        .disabled(true),
+                                    )
+                                },
+                            )
+                            .when(
+                                running && has_launch_target && !single_instance_active,
+                                |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!(
+                                            "launch-{}",
+                                            profile.name
+                                        )))
+                                        .primary()
+                                        .small()
+                                        .icon(launch_icon)
+                                        .label(launch_label)
+                                        .loading(self.is_profile_action_loading(
+                                            &profile.name,
+                                            Action::Launch,
+                                        ))
+                                        .disabled(busy || !ready_backend)
+                                        .on_click(
+                                            cx.listener(move |view, _, _, cx| {
+                                                view.run(
+                                                    Action::Launch,
+                                                    vec![launch_profile.clone()],
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                },
+                            )
+                            .when(running && app_instances > 0, |el| {
                                 el.child(
                                     Button::new(SharedString::from(format!(
-                                        "launch-{}",
+                                        "stop-app-{}",
                                         profile.name
                                     )))
-                                    .primary()
                                     .small()
-                                    .icon(launch_icon)
-                                    .label(launch_label)
+                                    .icon(IconName::Square)
+                                    .label(stop_app_label)
+                                    .tooltip("仅关闭隔离网络中运行的应用实例，不停止代理网络")
                                     .loading(
                                         self.is_profile_action_loading(
                                             &profile.name,
-                                            Action::Launch,
+                                            Action::StopApp,
                                         ),
                                     )
                                     .disabled(busy || !ready_backend)
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.run(Action::Launch, vec![launch_profile.clone()], cx);
-                                    })),
-                                )
-                            },
-                        )
-                        .when(running && app_instances > 0, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!(
-                                    "stop-app-{}",
-                                    profile.name
-                                )))
-                                .small()
-                                .icon(IconName::Square)
-                                .label(stop_app_label)
-                                .tooltip("仅关闭隔离网络中运行的应用实例，不停止代理网络")
-                                .loading(
-                                    self.is_profile_action_loading(&profile.name, Action::StopApp),
-                                )
-                                .disabled(busy || !ready_backend)
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
                                         view.run(
                                             Action::StopApp,
                                             vec![stop_app_profile.clone()],
                                             cx,
                                         );
-                                    },
-                                )),
-                            )
-                        })
-                        .when(running, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!("probe-{}", profile.name)))
+                                    })),
+                                )
+                            })
+                            .when(running, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "probe-{}",
+                                        profile.name
+                                    )))
                                     .small()
                                     .icon(IconName::Globe)
                                     .label("测试连接")
@@ -338,11 +377,14 @@ impl Dashboard {
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.run(Action::Probe, vec![probe_profile.clone()], cx);
                                     })),
-                            )
-                        })
-                        .when(can_stop, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!("stop-{}", profile.name)))
+                                )
+                            })
+                            .when(can_stop, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "stop-{}",
+                                        profile.name
+                                    )))
                                     .danger()
                                     .outline()
                                     .small()
@@ -359,85 +401,255 @@ impl Dashboard {
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.run(Action::Stop, vec![stop_profile.clone()], cx);
                                     })),
-                            )
-                        })
-                        .when(!running && !stopped, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!(
-                                    "refresh-one-{}",
-                                    profile.name
-                                )))
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label("刷新状态")
-                                .loading(
-                                    self.is_profile_action_loading(&profile.name, Action::Refresh),
                                 )
-                                .disabled(busy || !ready_backend)
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
+                            })
+                            .when(!running && !stopped, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "refresh-one-{}",
+                                        profile.name
+                                    )))
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新状态")
+                                    .loading(
+                                        self.is_profile_action_loading(
+                                            &profile.name,
+                                            Action::Refresh,
+                                        ),
+                                    )
+                                    .disabled(busy || !ready_backend)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
                                         view.run(
                                             Action::Refresh,
                                             vec![refresh_profile.clone()],
                                             cx,
                                         );
-                                    },
-                                )),
-                            )
-                        })
-                        .when(stopped && !confirming_remove, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!(
-                                    "ask-remove-{}",
-                                    profile.name
-                                )))
-                                .ghost()
-                                .small()
-                                .icon(AssetIcon::Trash)
-                                .tooltip("移除此配置")
-                                .disabled(busy)
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
+                                    })),
+                                )
+                            })
+                            .when(stopped && !confirming_remove, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ask-remove-{}",
+                                        profile.name
+                                    )))
+                                    .ghost()
+                                    .small()
+                                    .icon(AssetIcon::Trash)
+                                    .tooltip("移除此配置")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
                                         view.confirm_remove = Some(confirm_name.clone());
                                         cx.notify();
-                                    },
-                                )),
-                            )
-                        })
-                        .when(stopped && confirming_remove, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!(
-                                    "confirm-remove-{}",
-                                    profile.name
-                                )))
-                                .danger()
-                                .small()
-                                .label("确认移除")
-                                .disabled(busy)
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
+                                    })),
+                                )
+                            })
+                            .when(stopped && confirming_remove, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "confirm-remove-{}",
+                                        profile.name
+                                    )))
+                                    .danger()
+                                    .small()
+                                    .label("确认移除")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
                                         view.remove_profile(&remove_name, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "cancel-remove-{}",
-                                    profile.name
-                                )))
-                                .ghost()
-                                .small()
-                                .label("取消")
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "cancel-remove-{}",
+                                        profile.name
+                                    )))
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|view, _, _, cx| {
                                         view.confirm_remove = None;
                                         cx.notify();
-                                    },
-                                )),
-                            )
-                        }),
-                ),
-        )
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+            .children(
+                editing_identity
+                    .map(|form| self.render_profile_identity_editor(form, snapshot.state, p, cx)),
+            )
+    }
+
+    fn render_profile_identity_editor(
+        &self,
+        form: &ProfileEditForm,
+        state: State,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let busy = self.is_busy();
+        let updating = self.is_updating_profile(&form.original_name);
+        let raw_name = form.name.read(cx).value();
+        let raw_host = form.host.read(cx).value();
+        let raw_port = form.port.read(cx).value();
+        let preview_name = if raw_name.trim().is_empty() {
+            form.original_name.as_str()
+        } else {
+            raw_name.trim()
+        };
+        let preview_host = if raw_host.trim().is_empty() {
+            DEFAULT_PROXY_HOST
+        } else {
+            raw_host.trim()
+        };
+        let preview_port = if raw_port.trim().is_empty() {
+            "20112"
+        } else {
+            raw_port.trim()
+        };
+        let needs_stop = matches!(state, State::Running | State::Degraded);
+        let blocked_state = matches!(state, State::Unknown | State::Unmanaged);
+
+        v_flex()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .rounded(px(10.))
+            .bg(p.surface_inset)
+            .border_1()
+            .border_color(p.border_strong)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(section_header(
+                        AssetIcon::SlidersHorizontal,
+                        "修改配置名称与代理设置",
+                        p,
+                    ))
+                    .child(mono_chip(
+                        format!("npg-{preview_name}  →  socks5://{preview_host}:{preview_port}"),
+                        p.accent_text,
+                        p,
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(field_label("配置名称", Some("小写字母开头，1–24 位"), p))
+                            .child(Input::new(&form.name).disabled(busy)),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(156.))
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(field_label("SOCKS5 地址", Some("默认 127.0.0.1"), p))
+                            .child(Input::new(&form.host).disabled(busy)),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(110.))
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(field_label("端口", Some("1–65535"), p))
+                            .child(Input::new(&form.port).disabled(busy)),
+                    ),
+            )
+            .when(needs_stop, |el| {
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(p.warning_soft)
+                        .border_1()
+                        .border_color(p.warning_border)
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(p.warning_text),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(p.warning_text)
+                                .child("当前隔离网络正在运行；保存将先停止并清理旧命名空间（不会自动重启应用），再写入新配置。"),
+                        ),
+                )
+            })
+            .when(blocked_state, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(p.warning_soft)
+                        .border_1()
+                        .border_color(p.warning_border)
+                        .text_xs()
+                        .text_color(p.warning_text)
+                        .child("请先刷新状态或解决命名空间冲突后再保存修改。"),
+                )
+            })
+            .children(self.profile_edit_error.as_ref().map(|error| {
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(p.danger_soft)
+                    .border_1()
+                    .border_color(p.danger_border)
+                    .text_xs()
+                    .text_color(p.danger_text)
+                    .child(error.clone())
+            }))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-profile-edit")
+                            .ghost()
+                            .small()
+                            .label("取消")
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.editing_profile = None;
+                                view.profile_edit_error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save-profile-edit")
+                            .small()
+                            .when(needs_stop, |btn| btn.warning())
+                            .when(!needs_stop, |btn| btn.primary())
+                            .icon(IconName::Check)
+                            .label(if needs_stop {
+                                "停止网络并保存"
+                            } else {
+                                "保存修改"
+                            })
+                            .loading(updating)
+                            .disabled(busy || blocked_state)
+                            .on_click(cx.listener(|view, _, _, cx| view.save_edit_profile(cx))),
+                    ),
+            )
     }
 
     fn render_topology_and_telemetry(
@@ -449,7 +661,7 @@ impl Dashboard {
     ) -> Div {
         let running = snapshot.state == State::Running;
         let degraded = snapshot.state == State::Degraded;
-        let endpoint = snapshot.proxy_port.unwrap_or(profile.proxy_port);
+        let proxy_endpoint = snapshot.proxy_endpoint(profile);
         let (_, target_brief) = self.profile_target_brief(profile);
         let app_instances = snapshot.running_app_instances();
         let proc_subtitle = if running && app_instances > 1 {
@@ -543,7 +755,7 @@ impl Dashboard {
                         pipeline_node(
                             AssetIcon::Server,
                             "SOCKS5 出口",
-                            format!("127.0.0.1:{endpoint}"),
+                            proxy_endpoint,
                             proxy_tone,
                             p,
                             cx,

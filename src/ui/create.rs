@@ -2,6 +2,7 @@ use super::Dashboard;
 use super::widgets::{
     Tone, card, field_label, mono_chip, pipeline_arrow, pipeline_node, section_header,
 };
+use crate::profiles::DEFAULT_PROXY_HOST;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{
@@ -21,11 +22,17 @@ impl Dashboard {
     pub fn render_create_view(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
         let raw_name = self.new_name.read(cx).value();
+        let raw_host = self.new_host.read(cx).value();
         let raw_port = self.new_port.read(cx).value();
         let preview_name = if raw_name.trim().is_empty() {
             "my-proxy"
         } else {
             raw_name.trim()
+        };
+        let preview_host = if raw_host.trim().is_empty() {
+            DEFAULT_PROXY_HOST
+        } else {
+            raw_host.trim()
         };
         let preview_port = if raw_port.trim().is_empty() {
             "20112"
@@ -78,7 +85,11 @@ impl Dashboard {
                 card(p)
                     .p_5()
                     .gap_4()
-                    .child(section_header(AssetIcon::SlidersHorizontal, "网络标识与代理端口", p))
+                    .child(section_header(
+                        AssetIcon::SlidersHorizontal,
+                        "网络标识与 SOCKS5 代理",
+                        p,
+                    ))
                     .child(
                         h_flex()
                             .w_full()
@@ -91,17 +102,25 @@ impl Dashboard {
                                     .gap_1p5()
                                     .child(field_label(
                                         "配置名称",
-                                        Some("小写字母开头，1–24 位（a-z / 0-9 / -）"),
+                                        Some("小写字母开头，1–24 位"),
                                         p,
                                     ))
                                     .child(Input::new(&self.new_name).disabled(busy)),
                             )
                             .child(
                                 v_flex()
-                                    .w(px(210.))
+                                    .w(px(164.))
                                     .flex_shrink_0()
                                     .gap_1p5()
-                                    .child(field_label("本机 SOCKS5 端口", Some("1–65535"), p))
+                                    .child(field_label("SOCKS5 地址", Some("默认 127.0.0.1"), p))
+                                    .child(Input::new(&self.new_host).disabled(busy)),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(116.))
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .child(field_label("端口", Some("1–65535"), p))
                                     .child(Input::new(&self.new_port).disabled(busy)),
                             ),
                     )
@@ -139,7 +158,7 @@ impl Dashboard {
                                     .child(pipeline_node(
                                         AssetIcon::Cable,
                                         "命名空间网卡",
-                                        format!("tun0 · npg-{preview_name}"),
+                                        "tun0",
                                         Tone::Neutral,
                                         p,
                                         cx,
@@ -154,14 +173,17 @@ impl Dashboard {
                                         cx,
                                     ))
                                     .child(pipeline_arrow(true, p))
-                                    .child(pipeline_node(
-                                        AssetIcon::Server,
-                                        "宿主机出口",
-                                        format!("127.0.0.1:{preview_port}"),
-                                        Tone::Accent,
-                                        p,
-                                        cx,
-                                    )),
+                                    .child(
+                                        pipeline_node(
+                                            AssetIcon::Server,
+                                            "SOCKS5 出口",
+                                            format!("{preview_host}:{preview_port}"),
+                                            Tone::Accent,
+                                            p,
+                                            cx,
+                                        )
+                                        .min_w(px(136.)),
+                                    ),
                             ),
                     )
                     .child(Separator::horizontal())

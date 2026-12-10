@@ -151,6 +151,49 @@ pub enum ActiveWork {
         target: Option<String>,
         action: Action,
     },
+    UpdateProfile {
+        original_name: String,
+    },
+}
+
+pub struct ProfileEditForm {
+    pub original_name: String,
+    pub name: Entity<InputState>,
+    pub host: Entity<InputState>,
+    pub port: Entity<InputState>,
+}
+
+impl ProfileEditForm {
+    pub fn from_profile(
+        profile: &Profile,
+        window: &mut Window,
+        cx: &mut Context<Dashboard>,
+    ) -> Self {
+        let name = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("例如 grok-test");
+            input.set_value(profile.name.clone(), window, cx);
+            input
+        });
+        let host = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(profiles::DEFAULT_PROXY_HOST);
+            input.set_value(profile.proxy_host().to_owned(), window, cx);
+            input
+        });
+        let port = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("例如 20112");
+            input.set_value(profile.proxy_port.to_string(), window, cx);
+            input
+        });
+        cx.observe(&name, |_, _, cx| cx.notify()).detach();
+        cx.observe(&host, |_, _, cx| cx.notify()).detach();
+        cx.observe(&port, |_, _, cx| cx.notify()).detach();
+        Self {
+            original_name: profile.name.clone(),
+            name,
+            host,
+            port,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -167,9 +210,12 @@ pub struct Dashboard {
     pub view: WorkspaceView,
     pub filter: Entity<InputState>,
     pub new_name: Entity<InputState>,
+    pub new_host: Entity<InputState>,
     pub new_port: Entity<InputState>,
     pub new_launch: LaunchForm,
     pub create_error: Option<String>,
+    pub editing_profile: Option<ProfileEditForm>,
+    pub profile_edit_error: Option<String>,
     pub editing: Option<(String, LaunchForm)>,
     pub edit_error: Option<String>,
     pub confirm_remove: Option<String>,
@@ -205,9 +251,12 @@ impl Dashboard {
 
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选配置…"));
         let new_name = cx.new(|cx| InputState::new(window, cx).placeholder("例如 grok-test"));
+        let new_host =
+            cx.new(|cx| InputState::new(window, cx).placeholder(profiles::DEFAULT_PROXY_HOST));
         let new_port = cx.new(|cx| InputState::new(window, cx).placeholder("例如 20112"));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
         cx.observe(&new_name, |_, _, cx| cx.notify()).detach();
+        cx.observe(&new_host, |_, _, cx| cx.notify()).detach();
         cx.observe(&new_port, |_, _, cx| cx.notify()).detach();
 
         let new_launch = LaunchForm::new(&apps, window, cx);
@@ -224,9 +273,12 @@ impl Dashboard {
             view: initial_view,
             filter,
             new_name,
+            new_host,
             new_port,
             new_launch,
             create_error: None,
+            editing_profile: None,
+            profile_edit_error: None,
             editing: None,
             edit_error: None,
             confirm_remove: None,
@@ -324,6 +376,16 @@ impl Dashboard {
         matches!(
             &self.active_work,
             Some(ActiveWork::ProfileAction { target: Some(t), .. }) if t == name
+        ) || matches!(
+            &self.active_work,
+            Some(ActiveWork::UpdateProfile { original_name }) if original_name == name
+        )
+    }
+
+    pub fn is_updating_profile(&self, name: &str) -> bool {
+        matches!(
+            &self.active_work,
+            Some(ActiveWork::UpdateProfile { original_name }) if original_name == name
         )
     }
 
@@ -355,6 +417,8 @@ impl Dashboard {
     pub fn select_profile(&mut self, name: String, cx: &mut Context<Self>) {
         if self.view != WorkspaceView::Detail(name.clone()) {
             self.view = WorkspaceView::Detail(name);
+            self.editing_profile = None;
+            self.profile_edit_error = None;
             self.editing = None;
             self.edit_error = None;
             self.confirm_remove = None;
@@ -364,6 +428,8 @@ impl Dashboard {
 
     pub fn open_create_view(&mut self, cx: &mut Context<Self>) {
         self.view = WorkspaceView::Create;
+        self.editing_profile = None;
+        self.profile_edit_error = None;
         self.editing = None;
         self.edit_error = None;
         self.confirm_remove = None;
@@ -551,18 +617,20 @@ impl Dashboard {
             return;
         }
         let name = self.new_name.read(cx).value();
+        let host = self.new_host.read(cx).value();
         let port = self.new_port.read(cx).value();
-        let result = Profile::parse(name.as_ref(), port.as_ref()).and_then(|mut profile| {
-            self.new_launch.apply(&mut profile, cx)?;
-            let mut next = self.profiles.clone();
-            if next.iter().any(|p| p.name == profile.name) {
-                return Err("已有同名配置。请停止并移除旧配置，或换一个名称。".into());
-            }
-            next.push(profile.clone());
-            profiles::save(&next)?;
-            self.profiles = next;
-            Ok(profile)
-        });
+        let result = Profile::parse_with_host(name.as_ref(), host.as_ref(), port.as_ref())
+            .and_then(|mut profile| {
+                self.new_launch.apply(&mut profile, cx)?;
+                let mut next = self.profiles.clone();
+                if next.iter().any(|p| p.name == profile.name) {
+                    return Err("已有同名配置。请停止并移除旧配置，或换一个名称。".into());
+                }
+                next.push(profile.clone());
+                profiles::save(&next)?;
+                self.profiles = next;
+                Ok(profile)
+            });
         match result {
             Ok(profile) => {
                 self.reset_create_form(window, cx);
@@ -584,11 +652,216 @@ impl Dashboard {
     pub fn reset_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_name
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.new_host
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.new_port
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.new_launch.reset(window, cx);
         self.create_error = None;
         cx.notify();
+    }
+
+    pub fn start_edit_profile(
+        &mut self,
+        profile: &Profile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_profile = Some(ProfileEditForm::from_profile(profile, window, cx));
+        self.profile_edit_error = None;
+        self.editing = None;
+        self.edit_error = None;
+        self.confirm_remove = None;
+        cx.notify();
+    }
+
+    pub fn save_edit_profile(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() || self.load_failed {
+            return;
+        }
+        let Some(form) = &self.editing_profile else {
+            return;
+        };
+        let original_name = form.original_name.clone();
+        let new_name = form.name.read(cx).value();
+        let new_host = form.host.read(cx).value();
+        let new_port = form.port.read(cx).value();
+
+        let (next, updated, changed) = match apply_profile_identity(
+            &self.profiles,
+            &original_name,
+            new_name.as_ref(),
+            new_host.as_ref(),
+            new_port.as_ref(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.profile_edit_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+
+        if !changed {
+            self.editing_profile = None;
+            self.profile_edit_error = None;
+            self.notice = Some(Notice {
+                message: "配置名称与代理设置未发生变化。".into(),
+                tone: Tone::Neutral,
+            });
+            cx.notify();
+            return;
+        }
+
+        let current_state = self
+            .states
+            .get(&original_name)
+            .map_or(State::Unknown, |s| s.state);
+
+        match current_state {
+            State::Stopped => self.commit_profile_update(&original_name, next, updated, false, cx),
+            State::Running | State::Degraded => {
+                self.backend_setup = backend::setup();
+                if self.backend_setup != Setup::Ready {
+                    self.profile_edit_error =
+                        Some("系统后端未就绪，请先安装或更新后端后再停止并保存。".into());
+                    cx.notify();
+                    return;
+                }
+                let Some(old_profile) = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == original_name)
+                    .cloned()
+                else {
+                    self.profile_edit_error = Some("配置已不存在。".into());
+                    cx.notify();
+                    return;
+                };
+                self.active_work = Some(ActiveWork::UpdateProfile {
+                    original_name: original_name.clone(),
+                });
+                self.profile_edit_error = None;
+                self.notice = Some(Notice {
+                    message: format!("正在停止 {original_name} 的旧网络并保存修改…").into(),
+                    tone: Tone::Accent,
+                });
+
+                let renamed = updated.name != original_name;
+                let check_target = updated.clone();
+                let pending = cx.background_executor().spawn(async move {
+                    if renamed {
+                        if let Ok(target_state) = backend::execute(Action::Refresh, &check_target) {
+                            if target_state.state != State::Stopped {
+                                return Err((
+                                    format!(
+                                        "目标命名空间 npg-{} 已被占用，未停止原配置。",
+                                        check_target.name
+                                    ),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    match backend::execute(Action::Stop, &old_profile) {
+                        Ok(_) => Ok(()),
+                        Err(error) => {
+                            let fallback = backend::execute(Action::Refresh, &old_profile).ok();
+                            Err((error, fallback))
+                        }
+                    }
+                });
+
+                cx.spawn(async move |this, cx| {
+                    let outcome = pending.await;
+                    if let Some(this) = this.upgrade() {
+                        this.update(cx, |view, cx| {
+                            view.active_work = None;
+                            match outcome {
+                                Ok(()) => {
+                                    view.commit_profile_update(
+                                        &original_name,
+                                        next,
+                                        updated,
+                                        true,
+                                        cx,
+                                    );
+                                }
+                                Err((error, fallback)) => {
+                                    if let Some(snapshot) = fallback {
+                                        view.states.insert(original_name.clone(), snapshot);
+                                    }
+                                    view.profile_edit_error = Some(error.clone());
+                                    view.notice = Some(Notice {
+                                        message: error.into(),
+                                        tone: Tone::Danger,
+                                    });
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                })
+                .detach();
+                cx.notify();
+            }
+            State::Unknown | State::Unmanaged => {
+                self.profile_edit_error =
+                    Some("请先刷新状态或解决命名空间占用后再修改配置。".into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn commit_profile_update(
+        &mut self,
+        original_name: &str,
+        next: Vec<Profile>,
+        updated: Profile,
+        stopped_before_save: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = profiles::save(&next) {
+            self.profile_edit_error = Some(error.clone());
+            self.notice = Some(Notice {
+                message: error.into(),
+                tone: Tone::Danger,
+            });
+            cx.notify();
+            return;
+        }
+        self.profiles = next;
+        self.states.remove(original_name);
+        if updated.name != original_name {
+            if let Some(output) = self.command_results.remove(original_name) {
+                self.command_results.insert(updated.name.clone(), output);
+            }
+        }
+        self.view = WorkspaceView::Detail(updated.name.clone());
+        self.editing_profile = None;
+        self.profile_edit_error = None;
+        self.notice = Some(Notice {
+            message: if stopped_before_save {
+                format!(
+                    "已停止旧网络并更新配置 {}（socks5://{}）。",
+                    updated.name,
+                    updated.proxy_endpoint()
+                )
+            } else {
+                format!(
+                    "已更新配置 {}（socks5://{}）。",
+                    updated.name,
+                    updated.proxy_endpoint()
+                )
+            }
+            .into(),
+            tone: Tone::Success,
+        });
+        if self.backend_setup == Setup::Ready {
+            self.run(Action::Refresh, vec![updated], cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn start_edit_app(
@@ -598,6 +871,8 @@ impl Dashboard {
         cx: &mut Context<Self>,
     ) {
         let form = LaunchForm::from_profile(profile, &self.apps, window, cx);
+        self.editing_profile = None;
+        self.profile_edit_error = None;
         self.editing = Some((profile.name.clone(), form));
         self.edit_error = None;
         self.confirm_remove = None;
@@ -650,6 +925,14 @@ impl Dashboard {
                 if self.editing.as_ref().is_some_and(|(n, _)| n == name) {
                     self.editing = None;
                     self.edit_error = None;
+                }
+                if self
+                    .editing_profile
+                    .as_ref()
+                    .is_some_and(|f| f.original_name == name)
+                {
+                    self.editing_profile = None;
+                    self.profile_edit_error = None;
                 }
                 if self.profiles.is_empty() {
                     self.view = WorkspaceView::Create;
@@ -943,6 +1226,39 @@ pub fn apply_launch_binding(
     }
 }
 
+/// Validates and applies updated name + proxy host/port onto a profile list,
+/// preserving launch target settings and checking uniqueness against other profiles.
+pub fn apply_profile_identity(
+    profiles: &[Profile],
+    original_name: &str,
+    new_name: &str,
+    new_host: &str,
+    new_port: &str,
+) -> Result<(Vec<Profile>, Profile, bool), String> {
+    let parsed = Profile::parse_with_host(new_name, new_host, new_port)?;
+    let mut next = profiles.to_vec();
+    let index = next
+        .iter()
+        .position(|profile| profile.name == original_name)
+        .ok_or("配置已不存在。")?;
+    if next
+        .iter()
+        .enumerate()
+        .any(|(i, profile)| i != index && profile.name == parsed.name)
+    {
+        return Err("已有同名配置，请换一个名称。".into());
+    }
+    let current = &mut next[index];
+    let changed = current.name != parsed.name
+        || current.proxy_host != parsed.proxy_host
+        || current.proxy_port != parsed.proxy_port;
+    current.name = parsed.name;
+    current.proxy_host = parsed.proxy_host;
+    current.proxy_port = parsed.proxy_port;
+    let updated = current.clone();
+    Ok((next, updated, changed))
+}
+
 /// Returns true when user-visible status fields changed between two snapshots.
 pub fn snapshot_changed(prev: &Snapshot, next: &Snapshot) -> bool {
     let services_key = |s: &Snapshot| {
@@ -951,6 +1267,7 @@ pub fn snapshot_changed(prev: &Snapshot, next: &Snapshot) -> bool {
             .map(|svc| (svc.relay, svc.tunnel, svc.dns))
     };
     prev.state != next.state
+        || prev.proxy_host != next.proxy_host
         || prev.proxy_port != next.proxy_port
         || prev.host != next.host
         || prev.peer != next.peer
@@ -979,7 +1296,7 @@ pub fn merge_snapshot(previous: Option<&Snapshot>, mut next: Snapshot, action: A
     next
 }
 
-/// Filters profiles by case-insensitive substring match against name, port,
+/// Filters profiles by case-insensitive substring match against name, proxy host/port,
 /// bound desktop app name, or command executable.
 pub fn matches_profile_filter(profile: &Profile, desktop_name: Option<&str>, query: &str) -> bool {
     let needle = query.trim().to_lowercase();
@@ -987,6 +1304,7 @@ pub fn matches_profile_filter(profile: &Profile, desktop_name: Option<&str>, que
         return true;
     }
     profile.name.to_lowercase().contains(&needle)
+        || profile.proxy_host().to_lowercase().contains(&needle)
         || profile.proxy_port.to_string().contains(&needle)
         || desktop_name.is_some_and(|name| name.to_lowercase().contains(&needle))
         || profile
@@ -1095,6 +1413,40 @@ mod tests {
         assert!(profile.desktop_id.is_none());
         assert!(profile.command.is_none());
         assert_eq!(profile.allow_multiple, None);
+    }
+
+    #[test]
+    fn profile_identity_update_preserves_launch_binding_and_checks_conflicts() {
+        let mut first = Profile::parse("grok-mihomo", "20112").unwrap();
+        first.desktop_id = Some("grok-bot.desktop".into());
+        first.allow_multiple = Some(true);
+        let second = Profile::parse("grok-xray", "10809").unwrap();
+        let list = vec![first, second];
+
+        let (_, _, changed) =
+            apply_profile_identity(&list, "grok-mihomo", "grok-mihomo", "127.0.0.1", "20112")
+                .unwrap();
+        assert!(!changed);
+
+        let (updated_list, updated, changed) =
+            apply_profile_identity(&list, "grok-mihomo", "grok-us", "192.168.1.9", "7900").unwrap();
+        assert!(changed);
+        assert_eq!(updated.name, "grok-us");
+        assert_eq!(updated.proxy_host(), "192.168.1.9");
+        assert_eq!(updated.proxy_port, 7900);
+        assert_eq!(updated.desktop_id.as_deref(), Some("grok-bot.desktop"));
+        assert_eq!(updated.allow_multiple, Some(true));
+        assert_eq!(updated_list[0], updated);
+        assert_eq!(updated_list[1].name, "grok-xray");
+
+        assert!(
+            apply_profile_identity(&list, "grok-mihomo", "grok-xray", "127.0.0.1", "20112")
+                .is_err()
+        );
+        assert!(
+            apply_profile_identity(&list, "grok-mihomo", "grok-mihomo", "0.0.0.0", "20112")
+                .is_err()
+        );
     }
 
     #[test]

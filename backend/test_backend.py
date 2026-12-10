@@ -39,11 +39,16 @@ class NetworkTests(unittest.TestCase):
     def test_name_and_port(self):
         self.assertEqual(helper.config_name('grok-test'), 'grok-test')
         self.assertEqual(helper.port_number('20112'), 20112)
+        self.assertEqual(helper.ipv4_host('127.0.0.1'), '127.0.0.1')
+        self.assertEqual(helper.ipv4_host('192.168.1.20'), '192.168.1.20')
         for name in ('', 'x/y', 'x;id', '-flag', 'A', 'a' * 25):
             with self.assertRaises(argparse.ArgumentTypeError):
                 helper.config_name(name)
         with self.assertRaises(argparse.ArgumentTypeError):
             helper.port_number('65536')
+        for bad_host in ('', '0.0.0.0', '224.0.0.1', '255.255.255.255', 'localhost', '127.0.0.1,fork'):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                helper.ipv4_host(bad_host)
 
     def test_slot_selection_skips_active_and_overlapping_subnets(self):
         with tempfile.TemporaryDirectory() as folder:

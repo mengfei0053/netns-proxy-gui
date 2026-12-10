@@ -1,7 +1,7 @@
 use super::widgets::{Tone, micro_pill};
 use super::{Dashboard, WorkspaceView, matches_profile_filter};
 use crate::backend::State;
-use crate::profiles::Profile;
+use crate::profiles::{DEFAULT_PROXY_HOST, Profile};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{
@@ -179,9 +179,17 @@ impl Dashboard {
         let state = snapshot.map_or(State::Unknown, |s| s.state);
         let selected = self.view == WorkspaceView::Detail(profile.name.clone());
         let working = self.is_profile_working(&profile.name);
+        let proxy_host = snapshot
+            .map(|s| s.proxy_host(profile))
+            .unwrap_or_else(|| profile.proxy_host());
         let endpoint = snapshot
             .and_then(|s| s.proxy_port)
             .unwrap_or(profile.proxy_port);
+        let endpoint_chip = if proxy_host == DEFAULT_PROXY_HOST {
+            format!(":{endpoint}")
+        } else {
+            format!("{proxy_host}:{endpoint}")
+        };
 
         let app_instances = snapshot.map_or(0, |s| s.running_app_instances());
         let is_terminal = profile.command.as_ref().is_some_and(|c| c.terminal);
@@ -309,7 +317,7 @@ impl Dashboard {
                                         p.text_muted
                                     })
                                     .flex_shrink_0()
-                                    .child(format!(":{endpoint}")),
+                                    .child(endpoint_chip),
                             ),
                     )
                     .child(

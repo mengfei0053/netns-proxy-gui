@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
-use std::{env, fs, io, path::PathBuf};
+use std::{env, fs, io, net::Ipv4Addr, path::PathBuf, str::FromStr};
+
+pub const DEFAULT_PROXY_HOST: &str = "127.0.0.1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Profile {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_host: Option<String>,
     pub proxy_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_id: Option<String>,
@@ -38,7 +42,12 @@ impl CommandSpec {
 }
 
 impl Profile {
+    #[cfg(test)]
     pub fn parse(name: &str, port: &str) -> Result<Self, String> {
+        Self::parse_with_host(name, DEFAULT_PROXY_HOST, port)
+    }
+
+    pub fn parse_with_host(name: &str, host: &str, port: &str) -> Result<Self, String> {
         let name = name.trim();
         if !(1..=24).contains(&name.len())
             || !name.as_bytes()[0].is_ascii_lowercase()
@@ -48,6 +57,7 @@ impl Profile {
         {
             return Err("名称须以小写字母开头，1–24 位，只允许小写字母、数字和连字符。".into());
         }
+        let proxy_host = parse_proxy_host(host)?;
         let proxy_port = port
             .trim()
             .parse::<u16>()
@@ -56,6 +66,7 @@ impl Profile {
             .ok_or("端口须在 1–65535 之间。")?;
         Ok(Self {
             name: name.into(),
+            proxy_host,
             proxy_port,
             desktop_id: None,
             command: None,
@@ -63,11 +74,32 @@ impl Profile {
         })
     }
 
+    pub fn proxy_host(&self) -> &str {
+        self.proxy_host.as_deref().unwrap_or(DEFAULT_PROXY_HOST)
+    }
+
+    pub fn proxy_endpoint(&self) -> String {
+        format!("{}:{}", self.proxy_host(), self.proxy_port)
+    }
+
     /// Whether this profile allows launching multiple concurrent instances.
     /// Defaults to `true` for CLI commands / terminals and `false` for desktop apps.
     pub fn allows_multiple_instances(&self) -> bool {
         self.allow_multiple.unwrap_or(self.command.is_some())
     }
+}
+
+pub fn parse_proxy_host(host: &str) -> Result<Option<String>, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_PROXY_HOST {
+        return Ok(None);
+    }
+    let addr = Ipv4Addr::from_str(trimmed)
+        .map_err(|_| "SOCKS5 地址须为有效 IPv4 地址（留空默认 127.0.0.1）。".to_owned())?;
+    if addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast() {
+        return Err("SOCKS5 地址不能为 0.0.0.0、多播或广播地址。".into());
+    }
+    Ok(Some(addr.to_string()))
 }
 
 pub fn valid_desktop_id(id: &str) -> bool {
@@ -84,6 +116,7 @@ pub fn defaults() -> Vec<Profile> {
         .into_iter()
         .map(|(name, proxy_port)| Profile {
             name: name.into(),
+            proxy_host: None,
             proxy_port,
             desktop_id: None,
             command: None,
@@ -111,7 +144,12 @@ pub fn load() -> Result<Vec<Profile>, String> {
         Err(e) => return Err(format!("{}：{e}", file.display())),
     };
     for profile in &items {
-        if Profile::parse(&profile.name, &profile.proxy_port.to_string())?.name != profile.name {
+        let parsed = Profile::parse_with_host(
+            &profile.name,
+            profile.proxy_host(),
+            &profile.proxy_port.to_string(),
+        )?;
+        if parsed.name != profile.name {
             return Err("配置中包含非规范名称。".into());
         }
         if profile
@@ -196,6 +234,24 @@ mod tests {
         }
         for port in ["0", "65536", "-1", "http://x", ""] {
             assert!(Profile::parse("grok", port).is_err(), "{port}");
+        }
+        assert_eq!(
+            Profile::parse_with_host("grok", "", "20112")
+                .unwrap()
+                .proxy_host(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            Profile::parse_with_host("grok", "192.168.1.50", "1080")
+                .unwrap()
+                .proxy_endpoint(),
+            "192.168.1.50:1080"
+        );
+        for bad_host in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "localhost"] {
+            assert!(
+                Profile::parse_with_host("grok", bad_host, "1080").is_err(),
+                "{bad_host}"
+            );
         }
     }
 }
