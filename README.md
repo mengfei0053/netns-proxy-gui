@@ -15,7 +15,7 @@ Grok Bot（普通用户）
 **推荐安装 deb**（以下为 amd64 示例）。本地文件名要带 `./`，并需要系统 APT 源可用：
 
 ```bash
-sudo apt install -y ./dist/netns-proxy-gui_0.4.0_amd64.deb
+sudo apt install -y ./dist/netns-proxy-gui_0.5.0_amd64.deb
 netns-proxy-gui
 ```
 
