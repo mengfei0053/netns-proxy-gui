@@ -100,6 +100,39 @@ def unit_exists(unit):
     return loaded.stdout.strip() not in ('', 'not-found')
 
 
+def matching_units(net, kind, active_only=True):
+    if kind == 'app':
+        patterns = (f'{net.name}-app.service', f'{net.name}-app-*.service', f'{net.name}-grok.service')
+        pattern = re.compile(rf'^{re.escape(net.name)}-(?:app(?:-[0-9]+)?|grok)\.service$')
+    elif kind == 'command':
+        patterns = (f'{net.name}-command.service', f'{net.name}-command-*.service')
+        pattern = re.compile(rf'^{re.escape(net.name)}-command(?:-[0-9]+)?\.service$')
+    else:
+        raise ValueError(f'unknown unit kind: {kind}')
+    args = [SYSTEMCTL, 'list-units', '--type=service', '--plain', '--full', '--no-legend', '--no-pager']
+    if active_only:
+        args.append('--state=active,activating')
+    else:
+        args.append('--all')
+    result = run(*args, *patterns, check=False)
+    if result.returncode != 0:
+        return []
+    units = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if fields and pattern.fullmatch(fields[0]) and fields[0] not in units:
+            units.append(fields[0])
+    return units
+
+
+def next_instance_service(net, prefix):
+    for index in range(1, 256):
+        service = f'{prefix}-{index}'
+        if not unit_exists(net.unit(service)):
+            return service
+    raise RuntimeError(f'too many {prefix} instances are running in {net.name}')
+
+
 def namespace_exists(net):
     return Path('/run/netns', net.name).exists()
 
@@ -112,6 +145,7 @@ def status(name):
         return {'state': 'unmanaged' if Path('/run/netns', f'npg-{name}').exists() else 'stopped'}
     net = Network(name, info['slot'])
     services = {svc: unit_active(net.unit(svc)) for svc in ('relay', 'tunnel', 'dns')}
+    app_units = matching_units(net, 'app', active_only=True)
     namespace = namespace_exists(net)
     tun = None  # An unprivileged refresh cannot enter the namespace to inspect tun0.
     if not namespace:
@@ -119,7 +153,14 @@ def status(name):
     elif os.geteuid() == 0:
         tun = run(IP, '-n', net.name, 'link', 'show', 'dev', TUN, check=False).returncode == 0
     ready = info.get('ready', False) and all(services.values()) and tun is not False
-    return {**info, 'state': 'running' if ready else 'degraded', 'services': services, 'tun': tun}
+    return {
+        **info,
+        'state': 'running' if ready else 'degraded',
+        'services': services,
+        'tun': tun,
+        'app_running': bool(app_units),
+        'app_instances': len(app_units),
+    }
 
 
 @contextlib.contextmanager
@@ -244,10 +285,12 @@ def cleanup(net):
     # Remove the only physical path even if a desktop process holds the old namespace open.
     if Path('/sys/class/net', net.veth).exists():
         attempt(lambda: run(IP, 'link', 'delete', 'dev', net.veth))
-    for svc in ('app', 'grok', 'command', 'probe', 'relay', 'tunnel', 'dns'):
-        unit = net.unit(svc)
+    dynamic_units = matching_units(net, 'app', active_only=False) + matching_units(net, 'command', active_only=False)
+    fixed_units = [net.unit(svc) for svc in ('app', 'grok', 'command', 'probe', 'relay', 'tunnel', 'dns')]
+    stop_units = list(dict.fromkeys(dynamic_units + fixed_units))
+    for unit in stop_units:
         if unit_exists(unit):
-            attempt(lambda: run(SYSTEMCTL, 'stop', unit))
+            attempt(lambda unit=unit: run(SYSTEMCTL, 'stop', unit))
     if namespace_exists(net):
         attempt(lambda: run(IP, 'netns', 'delete', net.name))
     # Keep ownership records on failure so cleanup can be retried.
@@ -300,8 +343,12 @@ def start(name, port):
     check_socks(port)
     net = find_slot(name)
     dns_conflict = os.path.lexists(net.dns_link) and not owns_dns_link(net)
-    if namespace_exists(net) or net.dns.exists() or dns_conflict or any(
-            unit_exists(net.unit(s)) for s in ('app', 'grok', 'command', 'probe', 'relay', 'tunnel', 'dns')) or net.probe_socket.exists():
+    existing_units = (
+        matching_units(net, 'app', active_only=False)
+        or matching_units(net, 'command', active_only=False)
+        or any(unit_exists(net.unit(s)) for s in ('app', 'grok', 'command', 'probe', 'relay', 'tunnel', 'dns'))
+    )
+    if namespace_exists(net) or net.dns.exists() or dns_conflict or existing_units or net.probe_socket.exists():
         raise RuntimeError(f'{net.name} collides with existing resources; choose another name')
     write_state(net, port)
     try:
@@ -388,12 +435,13 @@ def app_command(net, args, account, argv):
 def run_command(args):
     net, account = app_context(args)
     argv = app_command(net, args, account, app_argv(args.app_argv))
+    service = next_instance_service(net, 'command')
     capture = runpy.run_path(CAPTURE_PROGRAM)['capture']
     try:
         return capture([SYSTEMD_RUN, '--quiet', '--collect', '--wait', '--pipe', '--expand-environment=no',
                         '--property=Type=exec', '--property=RuntimeMaxSec=25s',
                         '--property=TimeoutStopSec=1s', '--property=KillMode=control-group',
-                        '--property=NoNewPrivileges=yes', f'--unit={net.unit("command")}', *argv], ENV)
+                        '--property=NoNewPrivileges=yes', f'--unit={net.unit(service)}', *argv], ENV)
     except subprocess.TimeoutExpired as error:
         raise RuntimeError('命令运行超时。') from error
 
@@ -402,7 +450,8 @@ def launch_app(args):
     net, account = app_context(args)
     if not (args.display or args.wayland_display):
         raise RuntimeError('start the GUI inside your desktop session, not over a plain terminal')
-    if any(unit_active(net.unit(svc)) for svc in ('app', 'grok')):
+    allow_multiple = getattr(args, 'allow_multiple', False)
+    if not allow_multiple and matching_units(net, 'app', active_only=True):
         raise RuntimeError('an application is already running in this profile; quit it first')
     argv = app_argv(args.app_argv)
     if getattr(args, 'terminal', False):
@@ -410,17 +459,33 @@ def launch_app(args):
         if not Path(terminal).is_file():
             raise RuntimeError('交互终端模式需要安装 xterm。')
         argv = [terminal, '-T', f'隔离终端 · {args.name}', '-e', *argv]
-    launch_service(net, 'app', *app_command(net, args, account, argv))
+    service = next_instance_service(net, 'app') if allow_multiple else 'app'
+    launch_service(net, service, *app_command(net, args, account, argv))
     time.sleep(0.35)
-    if not unit_active(net.unit('app')):
+    if not unit_active(net.unit(service)):
         raise RuntimeError('app exited or reused an existing instance; quit the ordinary instance '
-                           f'first and see journalctl -u {net.unit("app")}')
+                           f'first and see journalctl -u {net.unit(service)}')
+
+
+def stop_app(name):
+    try:
+        info = json.loads((STATE / f'npg-{name}.json').read_text())
+    except FileNotFoundError:
+        return
+    net = Network(name, info['slot'])
+    units = matching_units(net, 'app', active_only=False)
+    for fallback in (net.unit('app'), net.unit('grok')):
+        if fallback not in units and unit_exists(fallback):
+            units.append(fallback)
+    for unit in units:
+        if unit_exists(unit):
+            run(SYSTEMCTL, 'stop', unit)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     verbs = parser.add_subparsers(dest='verb', required=True)
-    for verb in ('status', 'start', 'stop', 'probe', 'launch-app', 'run-command'):
+    for verb in ('status', 'start', 'stop', 'probe', 'launch-app', 'stop-app', 'run-command'):
         cmd = verbs.add_parser(verb)
         cmd.add_argument('name', type=config_name)
         if verb == 'start':
@@ -429,6 +494,7 @@ def main():
             cmd.add_argument('--app-argv', required=True)
             if verb == 'launch-app':
                 cmd.add_argument('--terminal', action='store_true')
+                cmd.add_argument('--allow-multiple', action='store_true')
             for option in DESKTOP_ENV:
                 cmd.add_argument(f'--{option}', default='')
     args = parser.parse_args()
@@ -452,6 +518,8 @@ def main():
                 stop(args.name)
             elif args.verb == 'launch-app':
                 launch_app(args)
+            elif args.verb == 'stop-app':
+                stop_app(args.name)
         print(json.dumps(status(args.name)))
     except (OSError, RuntimeError, ValueError) as error:
         print(f'{args.verb} {args.name}: {error}', file=sys.stderr)

@@ -61,11 +61,19 @@ class NetworkTests(unittest.TestCase):
             helper.write_state(net, 20112, ready=True)
             with (patch.object(helper, 'namespace_exists', return_value=True) as namespace,
                   patch.object(helper, 'unit_active', return_value=True) as service,
+                  patch.object(helper, 'matching_units', return_value=['npg-test-app.service']) as apps,
                   patch.object(helper, 'run') as command,
                   patch.object(helper.os, 'geteuid', return_value=1000) as uid):
                 report = helper.status('test')
                 self.assertEqual((report['state'], report['tun']), ('running', None))
+                self.assertTrue(report['app_running'])
+                self.assertEqual(report['app_instances'], 1)
                 command.assert_not_called()
+
+                apps.return_value = []
+                report = helper.status('test')
+                self.assertFalse(report['app_running'])
+                self.assertEqual(report['app_instances'], 0)
 
                 service.return_value = False
                 self.assertEqual(helper.status('test')['state'], 'degraded')
@@ -81,6 +89,26 @@ class NetworkTests(unittest.TestCase):
                 command.return_value.returncode = 0
                 report = helper.status('test')
                 self.assertEqual((report['state'], report['tun']), ('running', True))
+
+    def test_matching_units_isolates_similar_profile_names(self):
+        net = helper.Network('grok', 0)
+        stdout = '\n'.join([
+            'npg-grok-app.service loaded active running app',
+            'npg-grok-app-1.service loaded active running term1',
+            'npg-grok-app-12.service loaded active running term12',
+            'npg-grok-grok.service loaded active running legacy',
+            'npg-grok-app-1-relay.service loaded active running unrelated profile',
+            'npg-grok-app-other.service loaded active running unrelated',
+        ])
+        response = helper.subprocess.CompletedProcess([], 0, stdout, '')
+        with patch.object(helper, 'run', return_value=response):
+            units = helper.matching_units(net, 'app', active_only=True)
+        self.assertEqual(units, [
+            'npg-grok-app.service',
+            'npg-grok-app-1.service',
+            'npg-grok-app-12.service',
+            'npg-grok-grok.service',
+        ])
 
     def test_probe_uses_local_socket_without_entering_namespace(self):
         info = {'state': 'running', 'slot': 0}
@@ -131,19 +159,58 @@ class NetworkTests(unittest.TestCase):
     def test_launch_app_places_argv_after_privilege_drop(self):
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir='/home/alice', pw_name='alice')
         args = argparse.Namespace(name='test', display=':0', wayland_display='',
-                                  app_argv=json.dumps(['/usr/bin/editor', 'a b', '$HOME']))
+                                  app_argv=json.dumps(['/usr/bin/editor', 'a b', '$HOME']),
+                                  allow_multiple=False)
         with (patch.dict(helper.os.environ, {'PKEXEC_UID': '1000'}),
               patch.object(helper.pwd, 'getpwuid', return_value=account),
               patch.object(helper, 'status', return_value={'state': 'running', 'slot': 0}),
-              patch.object(helper, 'unit_active', side_effect=[False, False, True]),
+              patch.object(helper, 'matching_units', return_value=[]),
+              patch.object(helper, 'unit_active', return_value=True),
               patch.object(helper.time, 'sleep'),
               patch.object(helper, 'launch_service') as command):
             helper.launch_app(args)
         argv = command.call_args.args
+        self.assertEqual(argv[1], 'app')
         self.assertIn('--reuid=1000', argv)
         self.assertIn('--no-new-privs', argv)
         self.assertLess(argv.index('/usr/bin/setpriv'), argv.index('/usr/bin/env'))
         self.assertEqual(argv[-3:], ('/usr/bin/editor', 'a b', '$HOME'))
+
+    def test_launch_app_single_and_multi_instance_behavior(self):
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir='/home/alice', pw_name='alice')
+        single_args = argparse.Namespace(name='grok', display=':0', wayland_display='',
+                                         app_argv=json.dumps(['/usr/bin/grok-bot']),
+                                         allow_multiple=False)
+        with (patch.dict(helper.os.environ, {'PKEXEC_UID': '1000'}),
+              patch.object(helper.pwd, 'getpwuid', return_value=account),
+              patch.object(helper, 'status', return_value={'state': 'running', 'slot': 0}),
+              patch.object(helper, 'matching_units', return_value=['npg-grok-app.service'])):
+            with self.assertRaisesRegex(RuntimeError, 'already running'):
+                helper.launch_app(single_args)
+
+        multi_args = argparse.Namespace(name='cli', display=':0', wayland_display='',
+                                        app_argv=json.dumps(['/usr/bin/bash']),
+                                        allow_multiple=True)
+        with (patch.dict(helper.os.environ, {'PKEXEC_UID': '1000'}),
+              patch.object(helper.pwd, 'getpwuid', return_value=account),
+              patch.object(helper, 'status', return_value={'state': 'running', 'slot': 0}),
+              patch.object(helper, 'unit_exists', side_effect=[True, False]),
+              patch.object(helper, 'unit_active', return_value=True),
+              patch.object(helper.time, 'sleep'),
+              patch.object(helper, 'launch_service') as command):
+            helper.launch_app(multi_args)
+        self.assertEqual(command.call_args.args[1], 'app-2')
+
+    def test_stop_app_stops_only_app_instances(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(helper, 'STATE', Path(folder)):
+            net = helper.Network('cli', 0)
+            helper.write_state(net, 20112, ready=True)
+            with (patch.object(helper, 'matching_units', return_value=['npg-cli-app-1.service', 'npg-cli-app-2.service']),
+                  patch.object(helper, 'unit_exists', side_effect=lambda u: u.startswith('npg-cli-app-')),
+                  patch.object(helper, 'run') as command):
+                helper.stop_app('cli')
+            stopped = [call.args[2] for call in command.call_args_list]
+            self.assertEqual(stopped, ['npg-cli-app-1.service', 'npg-cli-app-2.service'])
 
     def test_no_fallback_exit(self):
         net = helper.Network('test', 0)

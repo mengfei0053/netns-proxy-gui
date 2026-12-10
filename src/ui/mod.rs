@@ -20,7 +20,10 @@ use gpui_kit::{
     SharedString, Styled, Window, div, px,
 };
 use std::collections::HashMap;
+use std::time::Duration;
 use widgets::{Tone, notice_bar, status_pill};
+
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct DesktopApp {
@@ -53,6 +56,7 @@ pub struct LaunchForm {
     pub executable: Entity<InputState>,
     pub arguments: Entity<InputState>,
     pub terminal: bool,
+    pub allow_multiple: bool,
 }
 
 impl LaunchForm {
@@ -68,6 +72,7 @@ impl LaunchForm {
             arguments: cx
                 .new(|cx| InputState::new(window, cx).placeholder("-I https://example.com")),
             terminal: false,
+            allow_multiple: false,
         }
     }
 
@@ -87,13 +92,22 @@ impl LaunchForm {
                 input.set_value(spec.arguments.clone(), window, cx);
             });
             form.terminal = spec.terminal;
+            form.allow_multiple = profile.allows_multiple_instances();
         } else if let Some(desktop_id) = &profile.desktop_id {
             form.mode = LaunchMode::DesktopApp;
             form.picker.update(cx, |picker, cx| {
                 picker.set_selected_value(desktop_id, window, cx);
             });
+            form.allow_multiple = profile.allows_multiple_instances();
         }
         form
+    }
+
+    pub fn set_mode(&mut self, mode: LaunchMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.allow_multiple = matches!(mode, LaunchMode::Command);
+        }
     }
 
     pub fn apply(&self, profile: &mut Profile, cx: &App) -> Result<(), String> {
@@ -107,6 +121,7 @@ impl LaunchForm {
             executable.as_ref(),
             arguments.as_ref(),
             self.terminal,
+            self.allow_multiple,
         )
     }
 
@@ -119,6 +134,7 @@ impl LaunchForm {
         self.arguments
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.terminal = false;
+        self.allow_multiple = false;
     }
 }
 
@@ -160,6 +176,7 @@ pub struct Dashboard {
     pub diagnostics_open: bool,
     pub command_results: HashMap<String, CommandResult>,
     pub active_work: Option<ActiveWork>,
+    pub polling: bool,
     pub notice: Option<Notice>,
     pub load_failed: bool,
     pub backend_setup: Setup,
@@ -216,6 +233,7 @@ impl Dashboard {
             diagnostics_open: false,
             command_results: HashMap::new(),
             active_work: None,
+            polling: false,
             notice,
             load_failed,
             backend_setup: backend::setup(),
@@ -226,7 +244,76 @@ impl Dashboard {
         } else if this.backend_setup == Setup::Ready && !this.profiles.is_empty() {
             this.run(Action::Refresh, this.profiles.clone(), cx);
         }
+        this.start_status_poller(cx);
         this
+    }
+
+    fn start_status_poller(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(STATUS_POLL_INTERVAL).await;
+                let Some(entity) = this.upgrade() else {
+                    break;
+                };
+                let items = entity.update(cx, |view, _| {
+                    if view.is_busy()
+                        || view.polling
+                        || view.load_failed
+                        || view.backend_setup != Setup::Ready
+                        || view.profiles.is_empty()
+                    {
+                        return None;
+                    }
+                    view.polling = true;
+                    Some(view.profiles.clone())
+                });
+                let Some(items) = items else {
+                    continue;
+                };
+                let results = cx
+                    .background_executor()
+                    .spawn(async move {
+                        items
+                            .into_iter()
+                            .filter_map(|profile| {
+                                backend::execute(Action::Refresh, &profile)
+                                    .ok()
+                                    .map(|snapshot| (profile.name, snapshot))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let Some(entity) = this.upgrade() else {
+                    break;
+                };
+                entity.update(cx, |view, cx| {
+                    view.polling = false;
+                    if view.is_busy() {
+                        return;
+                    }
+                    let mut changed = false;
+                    for (name, snapshot) in results {
+                        if !view.profiles.iter().any(|p| p.name == name) {
+                            continue;
+                        }
+                        let merged =
+                            merge_snapshot(view.states.get(&name), snapshot, Action::Refresh);
+                        if view
+                            .states
+                            .get(&name)
+                            .is_none_or(|prev| snapshot_changed(prev, &merged))
+                        {
+                            view.states.insert(name, merged);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn is_busy(&self) -> bool {
@@ -441,6 +528,9 @@ impl Dashboard {
                                     probe_result.unwrap_or_else(|| action.title().into())
                                 }
                                 Action::Stop => "隔离网络已停止，进程不会回退到宿主机直连。".into(),
+                                Action::StopApp => {
+                                    "已关闭该配置中运行的应用实例，隔离网络继续保持运行。".into()
+                                }
                                 Action::Start => "隔离网络已启动并就绪。".into(),
                                 _ => format!("{}完成。", action.title()),
                             }
@@ -822,11 +912,13 @@ pub fn apply_launch_binding(
     executable: &str,
     arguments: &str,
     terminal: bool,
+    allow_multiple: bool,
 ) -> Result<(), String> {
     match mode {
         LaunchMode::None => {
             profile.desktop_id = None;
             profile.command = None;
+            profile.allow_multiple = None;
             Ok(())
         }
         LaunchMode::DesktopApp => {
@@ -835,20 +927,46 @@ pub fn apply_launch_binding(
                 .ok_or("请选择一个已安装的桌面应用。")?;
             profile.desktop_id = Some(desktop_id.to_owned());
             profile.command = None;
+            profile.allow_multiple = allow_multiple.then_some(true);
             Ok(())
         }
         LaunchMode::Command => {
             profile.command = Some(CommandSpec::parse(executable, arguments, terminal)?);
             profile.desktop_id = None;
+            profile.allow_multiple = if terminal && !allow_multiple {
+                Some(false)
+            } else {
+                None
+            };
             Ok(())
         }
     }
 }
 
+/// Returns true when user-visible status fields changed between two snapshots.
+pub fn snapshot_changed(prev: &Snapshot, next: &Snapshot) -> bool {
+    let services_key = |s: &Snapshot| {
+        s.services
+            .as_ref()
+            .map(|svc| (svc.relay, svc.tunnel, svc.dns))
+    };
+    prev.state != next.state
+        || prev.proxy_port != next.proxy_port
+        || prev.host != next.host
+        || prev.peer != next.peer
+        || prev.tun != next.tun
+        || prev.running_app_instances() != next.running_app_instances()
+        || prev.public_ip != next.public_ip
+        || services_key(prev) != services_key(next)
+}
+
 /// Preserves previously probed exit IP geolocation across plain status refreshes
 /// as long as the namespace session stays running on the same veth pair.
 pub fn merge_snapshot(previous: Option<&Snapshot>, mut next: Snapshot, action: Action) -> Snapshot {
-    if action == Action::Refresh && next.state == State::Running && next.public_ip.is_none() {
+    if matches!(action, Action::Refresh | Action::Launch | Action::StopApp)
+        && next.state == State::Running
+        && next.public_ip.is_none()
+    {
         if let Some(prev) = previous {
             if prev.state == State::Running && prev.host == next.host && prev.peer == next.peer {
                 next.public_ip = prev.public_ip;
@@ -906,8 +1024,16 @@ mod tests {
         let mut profile = Profile::parse("test-app", "20112").unwrap();
 
         assert!(
-            apply_launch_binding(&mut profile, LaunchMode::DesktopApp, None, "", "", false)
-                .is_err()
+            apply_launch_binding(
+                &mut profile,
+                LaunchMode::DesktopApp,
+                None,
+                "",
+                "",
+                false,
+                false
+            )
+            .is_err()
         );
 
         apply_launch_binding(
@@ -917,10 +1043,24 @@ mod tests {
             "",
             "",
             false,
+            false,
         )
         .unwrap();
         assert_eq!(profile.desktop_id.as_deref(), Some("grok-bot.desktop"));
         assert!(profile.command.is_none());
+        assert!(!profile.allows_multiple_instances());
+
+        apply_launch_binding(
+            &mut profile,
+            LaunchMode::DesktopApp,
+            Some("xfce4-terminal.desktop"),
+            "",
+            "",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(profile.allows_multiple_instances());
 
         apply_launch_binding(
             &mut profile,
@@ -929,6 +1069,7 @@ mod tests {
             "/usr/bin/curl",
             "-I https://example.com",
             false,
+            true,
         )
         .unwrap();
         assert!(profile.desktop_id.is_none());
@@ -936,10 +1077,42 @@ mod tests {
             profile.command.as_ref().map(|c| c.executable.as_str()),
             Some("/usr/bin/curl")
         );
+        assert!(profile.allows_multiple_instances());
 
-        apply_launch_binding(&mut profile, LaunchMode::None, None, "", "", false).unwrap();
+        apply_launch_binding(
+            &mut profile,
+            LaunchMode::Command,
+            None,
+            "/usr/bin/bash",
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!profile.allows_multiple_instances());
+
+        apply_launch_binding(&mut profile, LaunchMode::None, None, "", "", false, false).unwrap();
         assert!(profile.desktop_id.is_none());
         assert!(profile.command.is_none());
+        assert_eq!(profile.allow_multiple, None);
+    }
+
+    #[test]
+    fn snapshot_change_detects_app_instance_transitions() {
+        let idle = Snapshot {
+            state: State::Running,
+            app_running: false,
+            app_instances: 0,
+            ..Default::default()
+        };
+        let launched = Snapshot {
+            state: State::Running,
+            app_running: true,
+            app_instances: 1,
+            ..Default::default()
+        };
+        assert!(!snapshot_changed(&idle, &idle));
+        assert!(snapshot_changed(&idle, &launched));
     }
 
     #[test]

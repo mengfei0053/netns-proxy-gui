@@ -9,6 +9,8 @@ pub struct Profile {
     pub desktop_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_multiple: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,7 +59,14 @@ impl Profile {
             proxy_port,
             desktop_id: None,
             command: None,
+            allow_multiple: None,
         })
+    }
+
+    /// Whether this profile allows launching multiple concurrent instances.
+    /// Defaults to `true` for CLI commands / terminals and `false` for desktop apps.
+    pub fn allows_multiple_instances(&self) -> bool {
+        self.allow_multiple.unwrap_or(self.command.is_some())
     }
 }
 
@@ -78,6 +87,7 @@ pub fn defaults() -> Vec<Profile> {
             proxy_port,
             desktop_id: None,
             command: None,
+            allow_multiple: None,
         })
         .collect()
 }
@@ -151,6 +161,9 @@ mod tests {
             serde_json::from_str::<Profile>(&serde_json::to_string(&profile).unwrap()).unwrap(),
             profile
         );
+        assert!(!profile.allows_multiple_instances());
+        profile.allow_multiple = Some(true);
+        assert!(profile.allows_multiple_instances());
         assert!(!super::valid_desktop_id("../sample.desktop"));
     }
 
@@ -158,6 +171,7 @@ mod tests {
     fn validates_and_round_trips_command_config() {
         let mut profile = Profile::parse("cli-test", "20112").unwrap();
         profile.command = Some(CommandSpec::parse(" /usr/bin/bash ", "-i", true).unwrap());
+        assert!(profile.allows_multiple_instances());
         assert_eq!(
             serde_json::from_str::<Profile>(&serde_json::to_string(&profile).unwrap()).unwrap(),
             profile

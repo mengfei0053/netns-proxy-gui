@@ -167,8 +167,8 @@ pub fn pipeline_node(
     let (_, fg, bg, border) = tone.colors(p);
     v_flex()
         .flex_1()
-        .min_w(px(110.))
-        .px_3()
+        .min_w(px(96.))
+        .px_2p5()
         .py_2p5()
         .gap_1()
         .rounded(px(10.))

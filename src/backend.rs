@@ -151,6 +151,22 @@ pub struct Snapshot {
     pub region: Option<String>,
     pub city: Option<String>,
     pub command_result: Option<CommandResult>,
+    #[serde(default)]
+    pub app_running: bool,
+    #[serde(default)]
+    pub app_instances: usize,
+}
+
+impl Snapshot {
+    pub fn running_app_instances(&self) -> usize {
+        if self.app_instances > 0 {
+            self.app_instances
+        } else if self.app_running {
+            1
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -194,6 +210,7 @@ pub enum Action {
     Stop,
     Probe,
     Launch,
+    StopApp,
 }
 
 impl Action {
@@ -204,6 +221,7 @@ impl Action {
             Self::Stop => "停止网络",
             Self::Probe => "测试连接",
             Self::Launch => "启动应用",
+            Self::StopApp => "关闭应用",
         }
     }
 
@@ -214,6 +232,7 @@ impl Action {
             Self::Stop => "stop",
             Self::Probe => "probe",
             Self::Launch => "launch-app",
+            Self::StopApp => "stop-app",
         }
     }
 }
@@ -238,6 +257,9 @@ pub fn execute(action: Action, profile: &Profile) -> Result<Snapshot, String> {
         command.arg(profile.proxy_port.to_string());
     }
     if action == Action::Launch {
+        if verb == "launch-app" && profile.allows_multiple_instances() {
+            command.arg("--allow-multiple");
+        }
         let argv: Vec<String> = if let Some(spec) = &profile.command {
             if spec.terminal {
                 if !Path::new("/usr/bin/xterm").is_file() {

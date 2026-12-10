@@ -41,7 +41,7 @@ impl Dashboard {
             .overflow_y_scrollbar()
             .child(self.render_profile_hero(&profile, &snapshot, p, cx))
             .child(self.render_topology_and_telemetry(&profile, &snapshot, p, cx))
-            .child(self.render_launch_target_card(&profile, p, cx))
+            .child(self.render_launch_target_card(&profile, &snapshot, p, cx))
             .children(
                 command_result
                     .as_ref()
@@ -121,17 +121,43 @@ impl Dashboard {
             .is_some()
             || profile.command.is_some();
         let confirming_remove = self.confirm_remove.as_deref() == Some(profile.name.as_str());
+        let app_instances = snapshot.running_app_instances();
+        let allow_multiple = profile.allows_multiple_instances();
+        let is_oneshot = profile.command.as_ref().is_some_and(|spec| !spec.terminal);
+        let is_terminal = profile.command.as_ref().is_some_and(|spec| spec.terminal);
+        let single_instance_active = !is_oneshot && !allow_multiple && app_instances > 0;
 
-        let (launch_icon, launch_label) = match &profile.command {
-            Some(spec) if spec.terminal => (AssetIcon::Terminal, "打开终端"),
-            Some(_) => (AssetIcon::Terminal, "运行命令"),
-            None => (AssetIcon::AppWindow, "启动应用"),
+        let (launch_icon, launch_label) = match (&profile.command, app_instances > 0) {
+            (Some(spec), true) if spec.terminal => (AssetIcon::Terminal, "再开终端"),
+            (Some(spec), false) if spec.terminal => (AssetIcon::Terminal, "打开终端"),
+            (Some(_), _) => (AssetIcon::Terminal, "运行命令"),
+            (None, true) if allow_multiple => (AssetIcon::AppWindow, "再开实例"),
+            (None, _) => (AssetIcon::AppWindow, "启动应用"),
+        };
+        let stop_app_label = if app_instances > 1 {
+            format!("关闭全部 ({app_instances})")
+        } else if is_terminal {
+            "关闭终端".into()
+        } else {
+            "关闭应用".into()
+        };
+        let app_status_badge = if running && app_instances > 0 {
+            Some(if app_instances > 1 {
+                format!("{app_instances} 个实例运行中")
+            } else if is_terminal {
+                "终端运行中".into()
+            } else {
+                "应用运行中".into()
+            })
+        } else {
+            None
         };
 
         let start_profile = profile.clone();
         let stop_profile = profile.clone();
         let probe_profile = profile.clone();
         let launch_profile = profile.clone();
+        let stop_app_profile = profile.clone();
         let refresh_profile = profile.clone();
         let remove_name = profile.name.clone();
         let confirm_name = profile.name.clone();
@@ -148,7 +174,7 @@ impl Dashboard {
                         .min_w_0()
                         .child(
                             h_flex()
-                                .gap_2p5()
+                                .gap_2()
                                 .items_center()
                                 .flex_wrap()
                                 .child(
@@ -158,7 +184,19 @@ impl Dashboard {
                                         .text_color(p.text)
                                         .child(profile.name.clone()),
                                 )
-                                .child(status_pill(badge, tone, working, p)),
+                                .child(status_pill(badge, tone, working, p))
+                                .when_some(app_status_badge, |el, label| {
+                                    el.child(micro_pill(
+                                        Some(if is_terminal {
+                                            AssetIcon::Terminal
+                                        } else {
+                                            AssetIcon::AppWindow
+                                        }),
+                                        label,
+                                        Tone::Success,
+                                        p,
+                                    ))
+                                }),
                         )
                         .child(
                             h_flex()
@@ -212,9 +250,36 @@ impl Dashboard {
                                     })),
                             )
                         })
-                        .when(running && has_launch_target, |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!("launch-{}", profile.name)))
+                        .when(
+                            running && has_launch_target && single_instance_active,
+                            |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "launched-{}",
+                                        profile.name
+                                    )))
+                                    .success()
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::CircleCheck)
+                                    .label(if is_terminal {
+                                        "终端已启动"
+                                    } else {
+                                        "应用已启动"
+                                    })
+                                    .tooltip("单实例目标正在此隔离网络中运行，不可重复启动")
+                                    .disabled(true),
+                                )
+                            },
+                        )
+                        .when(
+                            running && has_launch_target && !single_instance_active,
+                            |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "launch-{}",
+                                        profile.name
+                                    )))
                                     .primary()
                                     .small()
                                     .icon(launch_icon)
@@ -229,6 +294,32 @@ impl Dashboard {
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.run(Action::Launch, vec![launch_profile.clone()], cx);
                                     })),
+                                )
+                            },
+                        )
+                        .when(running && app_instances > 0, |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!(
+                                    "stop-app-{}",
+                                    profile.name
+                                )))
+                                .small()
+                                .icon(IconName::Square)
+                                .label(stop_app_label)
+                                .tooltip("仅关闭隔离网络中运行的应用实例，不停止代理网络")
+                                .loading(
+                                    self.is_profile_action_loading(&profile.name, Action::StopApp),
+                                )
+                                .disabled(busy || !ready_backend)
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.run(
+                                            Action::StopApp,
+                                            vec![stop_app_profile.clone()],
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                         })
                         .when(running, |el| {
@@ -360,7 +451,24 @@ impl Dashboard {
         let degraded = snapshot.state == State::Degraded;
         let endpoint = snapshot.proxy_port.unwrap_or(profile.proxy_port);
         let (_, target_brief) = self.profile_target_brief(profile);
+        let app_instances = snapshot.running_app_instances();
+        let proc_subtitle = if running && app_instances > 1 {
+            format!("{target_brief} ×{app_instances}")
+        } else if running && app_instances == 1 {
+            format!("{target_brief} · 运行中")
+        } else {
+            target_brief
+        };
 
+        let proc_tone = if running && app_instances > 0 {
+            Tone::Success
+        } else if running {
+            Tone::Accent
+        } else if degraded {
+            Tone::Warning
+        } else {
+            Tone::Neutral
+        };
         let node_tone = if running {
             Tone::Success
         } else if degraded {
@@ -397,8 +505,8 @@ impl Dashboard {
             .child(
                 h_flex()
                     .w_full()
-                    .p_3()
-                    .gap_2()
+                    .p_2p5()
+                    .gap_1p5()
                     .rounded(px(10.))
                     .bg(p.surface_inset)
                     .border_1()
@@ -407,8 +515,8 @@ impl Dashboard {
                     .child(pipeline_node(
                         AssetIcon::Box,
                         "隔离进程",
-                        target_brief,
-                        node_tone,
+                        proc_subtitle,
+                        proc_tone,
                         p,
                         cx,
                     ))
@@ -416,7 +524,7 @@ impl Dashboard {
                     .child(pipeline_node(
                         AssetIcon::Cable,
                         "虚拟网卡",
-                        format!("tun0 · npg-{}", profile.name),
+                        "tun0",
                         node_tone,
                         p,
                         cx,
@@ -431,14 +539,17 @@ impl Dashboard {
                         cx,
                     ))
                     .child(pipeline_arrow(running, p))
-                    .child(pipeline_node(
-                        AssetIcon::Server,
-                        "SOCKS5 出口",
-                        format!("127.0.0.1:{endpoint}"),
-                        proxy_tone,
-                        p,
-                        cx,
-                    )),
+                    .child(
+                        pipeline_node(
+                            AssetIcon::Server,
+                            "SOCKS5 出口",
+                            format!("127.0.0.1:{endpoint}"),
+                            proxy_tone,
+                            p,
+                            cx,
+                        )
+                        .min_w(px(136.)),
+                    ),
             )
             .child(
                 h_flex()
@@ -647,6 +758,7 @@ impl Dashboard {
     fn render_launch_target_card(
         &self,
         profile: &Profile,
+        snapshot: &Snapshot,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -687,12 +799,48 @@ impl Dashboard {
             .child(if let Some((_, form)) = editing {
                 self.render_edit_launch_body(form, p, cx)
             } else {
-                self.render_launch_summary(profile, p, cx)
+                self.render_launch_summary(profile, snapshot, p, cx)
             })
     }
 
-    fn render_launch_summary(&self, profile: &Profile, p: &Palette, cx: &App) -> Div {
+    fn render_launch_summary(
+        &self,
+        profile: &Profile,
+        snapshot: &Snapshot,
+        p: &Palette,
+        cx: &App,
+    ) -> Div {
         let app = self.find_desktop_app(profile.desktop_id.as_deref());
+        let instances = snapshot.running_app_instances();
+        let running = snapshot.state == State::Running;
+        let multi = profile.allows_multiple_instances();
+        let instance_policy_pill = micro_pill(
+            None,
+            if multi {
+                "支持多实例"
+            } else {
+                "单实例"
+            },
+            Tone::Neutral,
+            p,
+        );
+        let live_state_pill = if running && instances > 0 {
+            Some(micro_pill(
+                None,
+                if instances > 1 {
+                    format!("运行中 · {instances} 个实例")
+                } else {
+                    "当前运行中".into()
+                },
+                Tone::Success,
+                p,
+            ))
+        } else if running && (app.is_some() || profile.command.as_ref().is_some_and(|c| c.terminal))
+        {
+            Some(micro_pill(None, "尚未启动", Tone::Neutral, p))
+        } else {
+            None
+        };
 
         v_flex()
             .p_3p5()
@@ -714,11 +862,23 @@ impl Dashboard {
                         format!("{} {}", spec.executable, spec.arguments)
                     };
                     let hint = if spec.terminal {
-                        "将在独立 xterm 终端中以当前用户启动，适合交互调试（需要 X11 或 XWayland）。"
+                        if multi {
+                            "支持同时打开多个独立 xterm 终端窗口（需要 X11 或 XWayland）。"
+                        } else {
+                            "单实例模式：同一时间只允许打开一个终端窗口。"
+                        }
                     } else {
-                        "直接按引号拆分参数执行，不经过 shell；最多捕获 16 KiB 输出，运行上限约 25 秒。"
+                        "可重复运行；直接按引号拆分参数执行，不经过 shell，最多捕获 16 KiB 输出。"
                     };
-                    el.child(h_flex().gap_2().items_center().child(mode_badge))
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(mode_badge)
+                            .child(instance_policy_pill)
+                            .children(live_state_pill),
+                    )
                         .child(
                             div()
                                 .px_2p5()
@@ -746,6 +906,8 @@ impl Dashboard {
                                 Tone::Accent,
                                 p,
                             ))
+                            .child(instance_policy_pill)
+                            .children(live_state_pill)
                             .child(
                                 div()
                                     .text_sm()
@@ -759,7 +921,11 @@ impl Dashboard {
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("以当前桌面用户启动并保留会话配置；单实例应用请先退出宿主机已有窗口。"),
+                            .child(if multi {
+                                "已开启多实例启动，可多次点击启动多个独立实例。"
+                            } else {
+                                "单实例应用（如 Grok Bot、浏览器）启动后会自动锁定避免重复拉起；启动前请先退出宿主机同应用窗口。"
+                            }),
                     ),
                 (None, None, Some(id)) => el
                     .child(
@@ -870,11 +1036,11 @@ impl Dashboard {
             cx.listener(move |view, _, _, cx| {
                 if editing {
                     if let Some((_, form)) = &mut view.editing {
-                        form.mode = mode;
+                        form.set_mode(mode);
                     }
                     view.edit_error = None;
                 } else {
-                    view.new_launch.mode = mode;
+                    view.new_launch.set_mode(mode);
                     view.create_error = None;
                 }
                 cx.notify();
@@ -935,6 +1101,38 @@ impl Dashboard {
                                 .search_placeholder("输入应用名称过滤")
                                 .disabled(busy),
                         )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .pt_1()
+                                .child(
+                                    Checkbox::new(SharedString::from(format!(
+                                        "{prefix}-app-multi"
+                                    )))
+                                    .label("允许同时启动多个实例")
+                                    .checked(form.allow_multiple)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |view, checked, _, cx| {
+                                        if editing {
+                                            if let Some((_, form)) = &mut view.editing {
+                                                form.allow_multiple = *checked;
+                                            }
+                                        } else {
+                                            view.new_launch.allow_multiple = *checked;
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("Grok Bot / 浏览器等单实例应用请保持关闭"),
+                                ),
+                        )
                         .children(self.app_error.as_ref().map(|error| {
                             div()
                                 .text_xs()
@@ -991,6 +1189,28 @@ impl Dashboard {
                                         cx.notify();
                                     })),
                                 )
+                                .when(form.terminal, |el| {
+                                    el.child(
+                                        Checkbox::new(SharedString::from(format!(
+                                            "{prefix}-cli-multi"
+                                        )))
+                                        .label("允许同时打开多个终端")
+                                        .checked(form.allow_multiple)
+                                        .disabled(busy)
+                                        .on_click(
+                                            cx.listener(move |view, checked, _, cx| {
+                                                if editing {
+                                                    if let Some((_, form)) = &mut view.editing {
+                                                        form.allow_multiple = *checked;
+                                                    }
+                                                } else {
+                                                    view.new_launch.allow_multiple = *checked;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()

@@ -183,10 +183,33 @@ impl Dashboard {
             .and_then(|s| s.proxy_port)
             .unwrap_or(profile.proxy_port);
 
-        let (dot_color, accent_bar, state_hint) = match state {
-            State::Running => (p.success, p.success, Some(("运行中", p.success_text))),
-            State::Degraded => (p.warning, p.warning, Some(("异常", p.warning_text))),
-            State::Unmanaged => (p.danger, p.danger, Some(("被占用", p.danger_text))),
+        let app_instances = snapshot.map_or(0, |s| s.running_app_instances());
+        let is_terminal = profile.command.as_ref().is_some_and(|c| c.terminal);
+        let (dot_color, accent_bar, state_hint): (_, _, Option<(String, _)>) = match state {
+            State::Running if app_instances > 1 => (
+                p.success,
+                p.success,
+                Some((format!("实例 ×{app_instances}"), p.success_text)),
+            ),
+            State::Running if app_instances == 1 => (
+                p.success,
+                p.success,
+                Some((
+                    if is_terminal {
+                        "终端运行中".into()
+                    } else {
+                        "应用运行中".into()
+                    },
+                    p.success_text,
+                )),
+            ),
+            State::Running => (
+                p.success,
+                p.success,
+                Some(("网络运行中".into(), p.accent_text)),
+            ),
+            State::Degraded => (p.warning, p.warning, Some(("异常".into(), p.warning_text))),
+            State::Unmanaged => (p.danger, p.danger, Some(("被占用".into(), p.danger_text))),
             State::Stopped => (p.text_muted, p.accent, None),
             State::Unknown => (p.border_strong, p.accent, None),
         };
