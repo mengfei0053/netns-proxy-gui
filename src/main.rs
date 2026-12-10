@@ -20,6 +20,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(980.), px(680.)), cx);
         gpui_kit::open_window(
             WindowOptions {
+                app_id: Some(env!("CARGO_PKG_NAME").into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(780.), px(540.))),
                 titlebar: Some(TitlebarOptions {

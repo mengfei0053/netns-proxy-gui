@@ -6,5 +6,6 @@ Comment=Manage isolated application networks with local SOCKS5 proxies
 Comment[zh_CN]=让应用在独立网络命名空间内使用本机 SOCKS5 代理
 Exec=/usr/bin/netns-proxy-gui
 Icon=netns-proxy-gui
+StartupWMClass=netns-proxy-gui
 Terminal=false
 Categories=Network;
