@@ -553,19 +553,18 @@ impl Dashboard {
             if let Some(this) = this.upgrade() {
                 this.update(cx, |view, cx| {
                     let mut first_error = None;
-                    let mut probe_result = None;
+                    let mut probe_partial = false;
                     for (profile, result, fallback) in results {
                         match result {
                             Ok(mut snapshot) => {
                                 if let Some(report) = snapshot.command_result.take() {
                                     view.command_results.insert(profile.name.clone(), report);
                                 }
-                                if let Some(ip) = snapshot.public_ip {
-                                    probe_result = Some(format!(
-                                        "{} · 出口 IPv4 {ip} ({})",
-                                        profile.name,
-                                        snapshot.location()
-                                    ));
+                                if action == Action::Probe {
+                                    probe_partial |= snapshot.public_ip.is_none()
+                                        || !snapshot
+                                            .metrics
+                                            .is_some_and(|metrics| metrics.complete());
                                 }
                                 let merged = merge_snapshot(
                                     view.states.get(&profile.name),
@@ -590,8 +589,8 @@ impl Dashboard {
                         },
                         None => Notice {
                             message: match action {
-                                Action::Probe => {
-                                    probe_result.unwrap_or_else(|| action.title().into())
+                                Action::Probe if probe_partial => {
+                                    "测试结束，部分结果未测得，详情见「公网出口与测速」。".into()
                                 }
                                 Action::Stop => "隔离网络已停止，进程不会回退到宿主机直连。".into(),
                                 Action::StopApp => {
@@ -601,7 +600,11 @@ impl Dashboard {
                                 _ => format!("{}完成。", action.title()),
                             }
                             .into(),
-                            tone: Tone::Success,
+                            tone: if probe_partial {
+                                Tone::Warning
+                            } else {
+                                Tone::Success
+                            },
                         },
                     });
                     cx.notify();
@@ -1274,15 +1277,17 @@ pub fn snapshot_changed(prev: &Snapshot, next: &Snapshot) -> bool {
         || prev.tun != next.tun
         || prev.running_app_instances() != next.running_app_instances()
         || prev.public_ip != next.public_ip
+        || prev.metrics != next.metrics
         || services_key(prev) != services_key(next)
 }
 
-/// Preserves previously probed exit IP geolocation across plain status refreshes
+/// Preserves previously probed exit IP and speed metrics across plain status refreshes
 /// as long as the namespace session stays running on the same veth pair.
 pub fn merge_snapshot(previous: Option<&Snapshot>, mut next: Snapshot, action: Action) -> Snapshot {
     if matches!(action, Action::Refresh | Action::Launch | Action::StopApp)
         && next.state == State::Running
         && next.public_ip.is_none()
+        && next.metrics.is_none()
     {
         if let Some(prev) = previous {
             if prev.state == State::Running && prev.host == next.host && prev.peer == next.peer {
@@ -1290,6 +1295,7 @@ pub fn merge_snapshot(previous: Option<&Snapshot>, mut next: Snapshot, action: A
                 next.country = prev.country.clone();
                 next.region = prev.region.clone();
                 next.city = prev.city.clone();
+                next.metrics = prev.metrics;
             }
         }
     }
@@ -1468,13 +1474,20 @@ mod tests {
     }
 
     #[test]
-    fn refresh_preserves_exit_ip_for_same_running_session_only() {
+    fn refresh_preserves_probe_results_for_same_running_session_only() {
+        use crate::backend::ProbeMetrics;
+
+        let metrics = ProbeMetrics {
+            latency_ms: Some(125),
+            download_bytes_per_second: Some(500_000),
+        };
         let prev = Snapshot {
             state: State::Running,
             host: Some("10.207.252.1".into()),
             peer: Some("10.207.252.2".into()),
             public_ip: Some(Ipv4Addr::new(1, 1, 1, 1)),
             country: Some("US".into()),
+            metrics: Some(metrics),
             ..Default::default()
         };
         let same_session = Snapshot {
@@ -1486,6 +1499,19 @@ mod tests {
         let merged = merge_snapshot(Some(&prev), same_session, Action::Refresh);
         assert_eq!(merged.public_ip, Some(Ipv4Addr::new(1, 1, 1, 1)));
         assert_eq!(merged.country.as_deref(), Some("US"));
+        assert_eq!(merged.metrics, Some(metrics));
+
+        let partial = Snapshot {
+            public_ip: None,
+            metrics: Some(ProbeMetrics {
+                latency_ms: Some(200),
+                download_bytes_per_second: None,
+            }),
+            ..merged.clone()
+        };
+        let retested = merge_snapshot(Some(&merged), partial.clone(), Action::Probe);
+        assert!(retested.public_ip.is_none());
+        assert_eq!(retested.metrics, partial.metrics);
 
         let restarted = Snapshot {
             state: State::Running,
@@ -1495,6 +1521,7 @@ mod tests {
         };
         let merged_restarted = merge_snapshot(Some(&prev), restarted, Action::Refresh);
         assert!(merged_restarted.public_ip.is_none());
+        assert!(merged_restarted.metrics.is_none());
 
         let stopped = Snapshot {
             state: State::Stopped,
@@ -1502,6 +1529,7 @@ mod tests {
         };
         let merged_stopped = merge_snapshot(Some(&prev), stopped, Action::Refresh);
         assert!(merged_stopped.public_ip.is_none());
+        assert!(merged_stopped.metrics.is_none());
     }
 
     #[test]

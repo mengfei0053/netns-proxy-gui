@@ -865,6 +865,7 @@ impl Dashboard {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let tested = snapshot.public_ip.is_some() || snapshot.metrics.is_some();
         v_flex()
             .flex_1()
             .min_w_0()
@@ -873,11 +874,15 @@ impl Dashboard {
             .rounded(px(10.))
             .bg(p.surface_inset)
             .border_1()
-            .border_color(if snapshot.public_ip.is_some() {
-                p.success_border
-            } else {
-                p.border
-            })
+            .border_color(
+                if snapshot.public_ip.is_some()
+                    && snapshot.metrics.is_some_and(|metrics| metrics.complete())
+                {
+                    p.success_border
+                } else {
+                    p.border
+                },
+            )
             .child(
                 h_flex()
                     .justify_between()
@@ -887,7 +892,7 @@ impl Dashboard {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_muted)
-                            .child("公网出口验证"),
+                            .child("公网出口与测速"),
                     )
                     .when(running, |el| {
                         el.child(
@@ -898,11 +903,7 @@ impl Dashboard {
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
-                            .label(if snapshot.public_ip.is_some() {
-                                "重测"
-                            } else {
-                                "立即检测"
-                            })
+                            .label(if tested { "重测" } else { "立即检测" })
                             .disabled(disabled)
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
@@ -950,19 +951,37 @@ impl Dashboard {
                                     .child(snapshot.location()),
                             ),
                     )
-            } else if running {
-                v_flex().gap_1().child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child("普通刷新不探测外网；点「测试连接」通过 tun0 验证出口 IP 与地区。"),
-                )
             } else {
-                v_flex().gap_1().child(
-                    div()
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_muted).child(if tested {
+                        "出口 IPv4 未查到"
+                    } else if running {
+                        "点「测试连接」测出口 IP、延迟和下载速度；普通刷新不测速。"
+                    } else {
+                        "启动网络后，可在命名空间内免提权测试连接。"
+                    }))
+            })
+            .when(tested, |el| {
+                let latency = snapshot.metrics.and_then(|metrics| metrics.latency_ms);
+                let download = snapshot
+                    .metrics
+                    .and_then(|metrics| metrics.download_bytes_per_second);
+                el.child(
+                    v_flex()
+                        .gap_1()
                         .text_xs()
-                        .text_color(p.text_muted)
-                        .child("启动网络后，可在命名空间内免提权查询真实出口 IPv4。"),
+                        .text_color(p.text_secondary)
+                        .child(latency.map_or_else(
+                            || "HTTPS 首字节延迟：未测得".into(),
+                            |ms| format!("HTTPS 首字节延迟：{ms} ms"),
+                        ))
+                        .child(download.map_or_else(
+                            || "下载速度：未测得".into(),
+                            |bytes| {
+                                format!("下载速度：{:.2} Mbps", bytes as f64 * 8.0 / 1_000_000.0)
+                            },
+                        )),
                 )
             })
     }

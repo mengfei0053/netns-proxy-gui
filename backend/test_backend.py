@@ -117,7 +117,8 @@ class NetworkTests(unittest.TestCase):
 
     def test_probe_uses_local_socket_without_entering_namespace(self):
         info = {'state': 'running', 'slot': 0}
-        response = {'public_ip': '8.8.8.8', 'country': 'US', 'region': 'California', 'city': 'Test'}
+        response = {'public_ip': '8.8.8.8', 'country': 'US', 'region': 'California', 'city': 'Test',
+                    'metrics': {'latency_ms': 125, 'download_bytes_per_second': 500000}}
         with (tempfile.TemporaryDirectory(dir='/tmp') as folder, socket.socket(socket.AF_UNIX) as server,
               patch.object(helper, 'STATE', Path(folder)), patch.object(helper, 'status', return_value=info),
               patch.object(helper.Network, 'inside') as inside):
@@ -265,6 +266,43 @@ class ProbeServiceTests(unittest.TestCase):
         for value in ('', '<html>', '::1', '10.0.0.1', '224.0.0.1'):
             with self.assertRaises(ValueError):
                 probe_service.public_ipv4(value)
+
+
+    def test_download_metrics_and_timeout(self):
+        for returncode, output, expected in (
+            (0, '200 0.1254 2097152 500000', {'latency_ms': 125, 'download_bytes_per_second': 500000}),
+            (28, '200 1.500 65536 6553', {'latency_ms': 1500, 'download_bytes_per_second': 6553}),
+            (28, '200 1.500 1024 102', {'latency_ms': 1500}),
+            (0, '200 0.250 1024 4096', {'latency_ms': 250}),
+            (0, '200 0.250 2097152 inf', {'latency_ms': 250}),
+            (22, '403 0.125 0 0', {}),
+            (28, '000 0 0 0', {}),
+            (0, '200 NaN 2097152 500000', {}),
+            (0, 'invalid stats', {}),
+        ):
+            with self.subTest(output=output), patch.object(probe_service.subprocess, 'run') as run:
+                run.return_value = probe_service.subprocess.CompletedProcess([], returncode, output)
+                self.assertEqual(probe_service.measure_download(), expected)
+                argv = run.call_args.args[0]
+                self.assertIn('--noproxy', argv)
+                self.assertEqual(argv[argv.index('--output') + 1], '/dev/null')
+                self.assertEqual(argv[argv.index('--max-filesize') + 1], str(probe_service.DOWNLOAD_BYTES))
+                self.assertEqual(argv[-1], probe_service.DOWNLOAD_URL)
+
+    def test_connection_keeps_independent_results(self):
+        ip = {'public_ip': '8.8.8.8'}
+        error = {'error': 'IP unavailable'}
+        metrics = {'latency_ms': 125}
+        for lookup, download, expected in (
+            (ip, metrics, {**ip, 'metrics': metrics}),
+            (ip, {}, {**ip, 'metrics': {}}),
+            (error, metrics, {'metrics': metrics}),
+            (error, {}, {'error': 'Connection test failed. Check the proxy, DNS, and test endpoints.'}),
+        ):
+            with (self.subTest(lookup=lookup, download=download),
+                  patch.object(probe_service, 'lookup', return_value=lookup),
+                  patch.object(probe_service, 'measure_download', return_value=download)):
+                self.assertEqual(probe_service.probe_connection(), expected)
 
 
 class DesktopTests(unittest.TestCase):

@@ -151,6 +151,7 @@ pub struct Snapshot {
     pub country: Option<String>,
     pub region: Option<String>,
     pub city: Option<String>,
+    pub metrics: Option<ProbeMetrics>,
     pub command_result: Option<CommandResult>,
     #[serde(default)]
     pub app_running: bool,
@@ -180,6 +181,18 @@ impl Snapshot {
         let host = self.proxy_host(profile);
         let port = self.proxy_port.unwrap_or(profile.proxy_port);
         format!("{host}:{port}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+pub struct ProbeMetrics {
+    pub latency_ms: Option<u64>,
+    pub download_bytes_per_second: Option<u64>,
+}
+
+impl ProbeMetrics {
+    pub fn complete(self) -> bool {
+        self.latency_ms.is_some() && self.download_bytes_per_second.is_some()
     }
 }
 
